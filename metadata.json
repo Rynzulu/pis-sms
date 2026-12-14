@@ -1,0 +1,11 @@
+{
+  "name": "background pics",
+  "description": "Full-stack School Management System with MySQL schema, RBAC for Admin, Teacher, Student, and Parent, attendance tracking, gradebook, fee management, and printable reports.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

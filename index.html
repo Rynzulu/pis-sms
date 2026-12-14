@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="RYN SMS" />
+    <meta name="theme-color" content="#0F234E" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <title>RYN School Management System</title>
+    <meta name="description" content="Full-stack School Management System with MySQL schema, RBAC for Admin, Teacher, Student, and Parent, attendance tracking, gradebook, fee management, and printable reports." />
+    <meta property="og:title" content="RYN School Management System" />
+    <meta property="og:description" content="Full-stack School Management System with MySQL schema, RBAC for Admin, Teacher, Student, and Parent, attendance tracking, gradebook, fee management, and printable reports." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="dns-prefetch" href="https://fonts.googleapis.com">
+    <link rel="dns-prefetch" href="https://fonts.gstatic.com">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"></noscript>
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased font-sans">
+    <div id="root">
+      <div id="ryn-boot-splash" style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;color:#0f172a;background:#f8fafc;position:relative;text-align:center">
+        <div style="position:fixed;top:0;left:0;right:0;height:4px;background:linear-gradient(90deg,#198A00 0%,#198A00 72%,#DE2010 72%,#DE2010 81%,#000000 81%,#000000 90%,#EF7D00 90%,#EF7D00 100%)"></div>
+        <div style="width:40px;height:40px;border:3px solid #cbd5e1;border-top-color:#1D4ED8;border-radius:50%;animation:ryn-spin .8s linear infinite"></div>
+        <p style="margin:14px 0 4px;font-size:14px;font-weight:600;color:#0B1938">Loading RYN School Management System...</p>
+        <p id="ryn-boot-subtext" style="margin:0;font-size:12px;color:#64748b">Preparing workspace and database connection</p>
+        <div id="ryn-slow-actions" style="display:none;margin-top:16px;gap:8px;flex-wrap:wrap;justify-content:center">
+          <button type="button" onclick="window.__RYN_HARD_RELOAD__()" style="padding:8px 14px;background:#0F234E;color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">Reload Page</button>
+          <button type="button" onclick="window.__RYN_RESET_CACHE_AND_RELOAD__()" style="padding:8px 14px;background:#e11d48;color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">Clear Cache &amp; Reload</button>
+        </div>
+      </div>
+      <style>@keyframes ryn-spin{to{transform:rotate(360deg)}}</style>
+    </div>
+    <script>
+      (function () {
+        var rootEl = document.getElementById('root');
+        window.__RYN_APP_MOUNTED__ = false;
+
+        function cacheBustNavigate() {
+          try {
+            var url = new URL(window.location.href);
+            url.searchParams.set('_cb', String(Date.now()));
+            window.location.replace(url.toString());
+          } catch (e) {
+            window.location.reload();
+          }
+        }
+        window.__RYN_HARD_RELOAD__ = cacheBustNavigate;
+
+        function resetCachesAndReload() {
+          var tasks = [];
+          try {
+            sessionStorage.removeItem('ryn_sw_cleaned_v2');
+            sessionStorage.removeItem('ryn_chunk_reload_at');
+          } catch (e) {}
+          try {
+            if (window.caches && window.caches.keys) {
+              tasks.push(
+                window.caches.keys().then(function (keys) {
+                  return Promise.all(keys.map(function (k) { return window.caches.delete(k); }));
+                }).catch(function () {})
+              );
+            }
+            if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              tasks.push(
+                navigator.serviceWorker.getRegistrations().then(function (regs) {
+                  return Promise.all(regs.map(function (r) { return r.unregister(); }));
+                }).catch(function () {})
+              );
+            }
+          } catch (e) {}
+          Promise.race([
+            Promise.all(tasks),
+            new Promise(function (resolve) { setTimeout(resolve, 1200); })
+          ]).finally(cacheBustNavigate);
+        }
+        window.__RYN_RESET_CACHE_AND_RELOAD__ = resetCachesAndReload;
+
+        function escapeHtml(str) {
+          return String(str || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        }
+
+        function showBootError(msg) {
+          if (window.__RYN_APP_MOUNTED__ || !rootEl) return;
+          rootEl.innerHTML =
+            '<div style="font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:48px auto;padding:24px;background:#fff;border:1px solid #fecdd3;border-radius:16px;color:#0f172a;box-shadow:0 10px 25px rgba(15,23,42,.08)">' +
+            '<h2 style="margin:0 0 8px;font-size:16px;color:#be123c">Unable to Load RYN SMS</h2>' +
+            '<p style="margin:0 0 14px;font-size:13px;color:#475569;line-height:1.5">' + escapeHtml(msg) + '</p>' +
+            '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+            '<button onclick="window.__RYN_HARD_RELOAD__()" style="padding:8px 14px;background:#0F234E;color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">Reload Page</button>' +
+            '<button onclick="window.__RYN_RESET_CACHE_AND_RELOAD__()" style="padding:8px 14px;background:#e11d48;color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer">Clear Cache &amp; Reload</button>' +
+            '</div></div>';
+        }
+
+        try {
+          if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              regs.forEach(function (reg) {
+                var swUrl = (reg.active && reg.active.scriptURL) || (reg.installing && reg.installing.scriptURL) || (reg.waiting && reg.waiting.scriptURL) || '';
+                if (swUrl.indexOf('dev-sw') !== -1) {
+                  reg.unregister();
+                }
+              });
+            }).catch(function () {});
+          }
+        } catch (e) {}
+
+        window.addEventListener('error', function (e) {
+          if (window.__RYN_APP_MOUNTED__) return;
+          var target = e && e.target;
+          var tag = target && target.tagName ? String(target.tagName).toUpperCase() : '';
+          var src = target ? String(target.src || target.href || '') : '';
+          if (tag) {
+            if (tag === 'LINK' && target.rel === 'stylesheet') {
+              if (!src || src.indexOf(window.location.origin) !== 0) return;
+            } else if (tag === 'SCRIPT') {
+              var isCriticalScript = src.indexOf('/src/main') !== -1 || src.indexOf('/assets/') !== -1;
+              if (!isCriticalScript) return;
+            } else {
+              return;
+            }
+          } else {
+            var filename = e && e.filename ? String(e.filename) : '';
+            if (!filename || filename.indexOf(window.location.origin) !== 0) return;
+            if (filename.indexOf('/src/') === -1 && filename.indexOf('/assets/') === -1) return;
+          }
+          var msg = (e && e.message)
+            ? e.message
+            : (src
+                ? 'Failed to load required application file: ' + src + '. Click "Clear Cache & Reload" to fetch the latest bundle.'
+                : 'A startup script failed to load. Click "Clear Cache & Reload" to refresh.');
+          showBootError(msg);
+        }, true);
+
+        window.addEventListener('unhandledrejection', function (e) {
+          if (!window.__RYN_APP_MOUNTED__) {
+            var reason = e && e.reason ? (e.reason.message || String(e.reason)) : '';
+            if (/Failed to fetch dynamically imported module|Importing a module script failed|Outdated Optimize Dep/i.test(reason)) {
+              resetCachesAndReload();
+            }
+          }
+        });
+
+        // Keep the splash alive if a slower connection takes longer than usual, showing optional inline refresh actions without aborting load
+        setTimeout(function () {
+          if (!window.__RYN_APP_MOUNTED__) {
+            var subtext = document.getElementById('ryn-boot-subtext');
+            if (subtext) {
+              subtext.textContent = 'Still downloading application modules on a slower connection — please wait...';
+            }
+            var actions = document.getElementById('ryn-slow-actions');
+            if (actions) {
+              actions.style.display = 'flex';
+            }
+          }
+        }, 12000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

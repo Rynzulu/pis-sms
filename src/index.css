@@ -1,0 +1,493 @@
+@import "tailwindcss";
+
+:root {
+  --zm-green: #198A00;
+  --zm-green-dark: #136800;
+  --zm-red: #DE2010;
+  --zm-black: #0f172a;
+  --zm-copper: #EF7D00;
+  --zm-navy: #0B1938;
+  --zm-navy-surface: #0F234E;
+  --zm-royal: #1D4ED8;
+  --zm-royal-dark: #1E40AF;
+}
+
+@layer base {
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  :focus-visible {
+    outline: 2px solid #1D4ED8;
+    outline-offset: 2px;
+  }
+}
+
+.zambia-flag-bar {
+  background: linear-gradient(
+    90deg,
+    #198A00 0%,
+    #198A00 72%,
+    #DE2010 72%,
+    #DE2010 81%,
+    #000000 81%,
+    #000000 90%,
+    #EF7D00 90%,
+    #EF7D00 100%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ============================================================================
+   Authenticated Workspace 90% Frosted Glass Theme (Matches LoginPortal)
+   Scoped to @media screen so @media print stays pure black-on-white.
+   Excludes modals, dialogs, printable sheets, .ryn-solid-surface, and inputs.
+   ============================================================================ */
+@media screen {
+  .ryn-glass-workspace :is(
+    .bg-white,
+    .bg-white\/95,
+    .bg-white\/90,
+    .bg-white\/80,
+    .bg-slate-50,
+    .bg-slate-50\/40,
+    .bg-slate-50\/50,
+    .bg-slate-50\/60,
+    .bg-slate-50\/70,
+    .bg-slate-50\/80,
+    .bg-slate-50\/90,
+    .bg-slate-100,
+    .bg-gray-50,
+    .bg-gray-100
+  ):not(input):not(select):not(textarea):not(option):not(.ryn-solid-surface):not(.ryn-solid-surface *):not(.fixed.inset-0):not(.fixed.inset-0 *):not([role="dialog"]):not([role="dialog"] *):not(.printable-modal-overlay):not(.printable-modal-overlay *):not(.printable-report-sheet):not(.printable-report-sheet *) {
+    background-color: rgba(255, 255, 255, 0.10);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  /* Avoid stacking backdrop-filter on individual table cells/rows for smooth scrolling */
+  .ryn-glass-workspace :is(thead, tbody, tr, th, td):is(
+    .bg-white,
+    .bg-slate-50,
+    .bg-slate-50\/80,
+    .bg-slate-100,
+    .bg-gray-50
+  ):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    background-color: rgba(255, 255, 255, 0.12);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  /* Light gradient headers/cards inside submodules -> frosted glass */
+  .ryn-glass-workspace :is(
+    .via-white,
+    .to-white,
+    .from-slate-50
+  ):not(.ryn-solid-surface):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  /* Frosted borders & table dividers inside workspace */
+  .ryn-glass-workspace :is(
+    .border-slate-200,
+    .border-slate-200\/80,
+    .border-slate-100,
+    .border-slate-300,
+    .border-gray-200
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    border-color: rgba(255, 255, 255, 0.25);
+  }
+
+  .ryn-glass-workspace :is(.divide-slate-100, .divide-slate-200):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) > :not(:first-child) {
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  /* Frosted hover states */
+  .ryn-glass-workspace :is(
+    .hover\:bg-slate-50:hover,
+    .hover\:bg-slate-50\/40:hover,
+    .hover\:bg-slate-100:hover,
+    .hover\:bg-white:hover
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    background-color: rgba(255, 255, 255, 0.18);
+  }
+
+  /* Crisp white typography on 90% transparent dark-scrimmed glass */
+  .ryn-glass-workspace :is(
+    .text-slate-900,
+    .text-slate-800,
+    .text-gray-900,
+    .text-gray-800,
+    .text-\[\#0B1938\],
+    .text-\[\#0F234E\],
+    .text-\[\#136800\]
+  ):not(input):not(select):not(textarea):not(option):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  }
+
+  .ryn-glass-workspace :is(
+    .text-slate-700,
+    .text-slate-600,
+    .text-gray-700,
+    .text-gray-600
+  ):not(input):not(select):not(textarea):not(option):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: rgba(255, 255, 255, 0.92);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  }
+
+  .ryn-glass-workspace :is(
+    .text-slate-500,
+    .text-slate-400,
+    .text-gray-500,
+    .text-gray-400
+  ):not(input):not(select):not(textarea):not(option):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: rgba(255, 255, 255, 0.78);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  }
+
+  /* Luminous accent text colors when placed directly on dark frosted glass */
+  .ryn-glass-workspace :is(
+    .text-\[\#1D4ED8\],
+    .text-\[\#1E40AF\],
+    .text-blue-600,
+    .text-blue-700,
+    .text-blue-800,
+    .text-blue-900,
+    .text-indigo-600,
+    .text-indigo-700,
+    .text-indigo-800,
+    .text-indigo-900
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #93c5fd;
+  }
+
+  .ryn-glass-workspace :is(
+    .text-\[\#198A00\],
+    .text-emerald-600,
+    .text-emerald-700,
+    .text-emerald-800,
+    .text-emerald-900,
+    .text-teal-600,
+    .text-teal-700,
+    .text-teal-800,
+    .text-teal-900,
+    .text-green-700,
+    .text-green-800
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #6ee7b7;
+  }
+
+  .ryn-glass-workspace :is(
+    .text-amber-700,
+    .text-amber-800,
+    .text-amber-900,
+    .text-amber-950,
+    .text-orange-700,
+    .text-orange-800
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #fcd34d;
+  }
+
+  .ryn-glass-workspace :is(
+    .text-rose-600,
+    .text-rose-700,
+    .text-rose-800,
+    .text-rose-900,
+    .text-red-600,
+    .text-red-700
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #fda4af;
+  }
+
+  .ryn-glass-workspace :is(
+    .text-violet-600,
+    .text-violet-700,
+    .text-violet-800,
+    .text-violet-900,
+    .text-purple-600,
+    .text-purple-700,
+    .text-purple-800,
+    .text-purple-900
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #c4b5fd;
+  }
+
+  .ryn-glass-workspace :is(
+    .text-sky-600,
+    .text-sky-700,
+    .text-sky-800,
+    .text-cyan-600,
+    .text-cyan-700,
+    .text-cyan-800
+  ):not(input):not(select):not(textarea):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #7dd3fc;
+  }
+
+  /* Translucent low-opacity tints (/20../60) -> frosted glass */
+  .ryn-glass-workspace :is(
+    .bg-amber-50\/20, .bg-amber-50\/30, .bg-amber-50\/35, .bg-amber-50\/40, .bg-amber-50\/50, .bg-amber-50\/60,
+    .bg-blue-50\/35, .bg-blue-50\/40, .bg-blue-50\/50,
+    .bg-emerald-50\/20, .bg-emerald-50\/30, .bg-emerald-50\/35, .bg-emerald-50\/40, .bg-emerald-50\/50, .bg-emerald-50\/60,
+    .bg-indigo-50\/20, .bg-indigo-50\/30, .bg-indigo-50\/40, .bg-indigo-50\/50, .bg-indigo-50\/60,
+    .bg-purple-50\/30,
+    .bg-rose-50\/20, .bg-rose-50\/30, .bg-rose-50\/40, .bg-rose-50\/50, .bg-rose-50\/60,
+    .bg-sky-50\/30,
+    .bg-teal-50\/30, .bg-teal-50\/40, .bg-teal-50\/50, .bg-teal-50\/60,
+    .bg-violet-50\/30, .bg-violet-50\/50
+  ):not(.ryn-solid-surface):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    background-color: rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  /* Restore crisp dark ink inside opaque/high-opacity semantic pills, badges, and alerts */
+  .ryn-glass-workspace :is(
+    .bg-emerald-50, .bg-emerald-50\/70, .bg-emerald-50\/80, .bg-emerald-50\/95, .bg-emerald-100, .bg-emerald-100\/70,
+    .bg-teal-50, .bg-teal-50\/70, .bg-teal-100,
+    .bg-amber-50, .bg-amber-50\/70, .bg-amber-50\/80, .bg-amber-50\/90, .bg-amber-100, .bg-amber-100\/70,
+    .bg-orange-50,
+    .bg-rose-50, .bg-rose-50\/70, .bg-rose-50\/95, .bg-rose-100, .bg-rose-100\/70,
+    .bg-red-50, .bg-red-100,
+    .bg-blue-50, .bg-blue-50\/70, .bg-blue-50\/80, .bg-blue-50\/90, .bg-blue-100,
+    .bg-indigo-50, .bg-indigo-50\/70, .bg-indigo-50\/80, .bg-indigo-100, .bg-indigo-100\/70, .bg-indigo-100\/80,
+    .bg-sky-50, .bg-sky-50\/70, .bg-sky-100,
+    .bg-cyan-50,
+    .bg-violet-50, .bg-violet-100,
+    .bg-purple-50, .bg-purple-50\/70, .bg-purple-50\/80, .bg-purple-50\/90, .bg-purple-100
+  ):not(.via-white):not(.to-white):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) {
+    color: #0f172a;
+    text-shadow: none;
+  }
+
+  .ryn-glass-workspace :is(
+    .bg-emerald-50, .bg-emerald-50\/70, .bg-emerald-50\/80, .bg-emerald-50\/95, .bg-emerald-100, .bg-emerald-100\/70,
+    .bg-teal-50, .bg-teal-50\/70, .bg-teal-100,
+    .bg-amber-50, .bg-amber-50\/70, .bg-amber-50\/80, .bg-amber-50\/90, .bg-amber-100, .bg-amber-100\/70,
+    .bg-orange-50,
+    .bg-rose-50, .bg-rose-50\/70, .bg-rose-50\/95, .bg-rose-100, .bg-rose-100\/70,
+    .bg-red-50, .bg-red-100,
+    .bg-blue-50, .bg-blue-50\/70, .bg-blue-50\/80, .bg-blue-50\/90, .bg-blue-100,
+    .bg-indigo-50, .bg-indigo-50\/70, .bg-indigo-50\/80, .bg-indigo-100, .bg-indigo-100\/70, .bg-indigo-100\/80,
+    .bg-sky-50, .bg-sky-50\/70, .bg-sky-100,
+    .bg-cyan-50,
+    .bg-violet-50, .bg-violet-100,
+    .bg-purple-50, .bg-purple-50\/70, .bg-purple-50\/80, .bg-purple-50\/90, .bg-purple-100
+  ):not(.via-white):not(.to-white):not(.ryn-solid-surface *):not(.fixed.inset-0 *):not([role="dialog"] *):not(.printable-report-sheet *) *:not(.text-white):not(.text-white *) {
+    color: #0f172a;
+    text-shadow: none;
+  }
+
+  /* Keep form controls readable just like LoginPortal inputs */
+  .ryn-glass-workspace :is(input, select, textarea):not([type="checkbox"]):not([type="radio"]):not(.bg-transparent) {
+    background-color: rgba(255, 255, 255, 0.92);
+    color: #0f172a;
+    border-color: rgba(255, 255, 255, 0.55);
+    text-shadow: none;
+  }
+
+  .ryn-glass-workspace :is(input, textarea)::placeholder {
+    color: #64748b;
+  }
+
+  .ryn-glass-workspace select option,
+  .ryn-glass-workspace select optgroup {
+    background-color: #ffffff;
+    color: #0f172a;
+  }
+
+  /* Preserve pure white text on solid saturated buttons & badges */
+  .ryn-glass-workspace .text-white,
+  .ryn-glass-workspace .text-white *:not(input):not(select):not(textarea):not(option) {
+    color: #ffffff;
+  }
+}
+
+@media print {
+  @page {
+    size: portrait;
+    margin: 8mm;
+  }
+
+  *, *::before, *::after {
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  html, body {
+    width: 100% !important;
+    height: auto !important;
+    min-height: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-size: 11pt !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  #root {
+    width: 100% !important;
+    height: auto !important;
+    min-height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+
+  /* Hide app navigation, headers, footers, and interactive elements */
+  header, footer, nav, aside, .print\:hidden,
+  button, input, select, textarea {
+    display: none !important;
+  }
+
+  /* When printing from a modal, hide background application chrome */
+  body.print-modal-active main,
+  body:has(.printable-modal-overlay) main {
+    display: none !important;
+  }
+
+  /* Force modal overlay to un-fix and flow naturally with full page width */
+  .printable-modal-overlay {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    min-height: auto !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    backdrop-filter: none !important;
+    overflow: visible !important;
+    display: block !important;
+    z-index: auto !important;
+  }
+
+  .printable-modal-card {
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    overflow: visible !important;
+    display: block !important;
+  }
+
+  /* Ensure the report card sheet scales cleanly to full page width */
+  .printable-report-sheet {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  /* Batch pagination: each student report card gets its own clean page */
+  .printable-report-page {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    page-break-after: always !important;
+    break-after: page !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .printable-report-page:last-child {
+    page-break-after: auto !important;
+    break-after: auto !important;
+    margin-bottom: 0 !important;
+  }
+
+  /* Table layout: scale across full printable width, avoid breaking rows */
+  table {
+    width: 100% !important;
+    max-width: 100% !important;
+    border-collapse: collapse !important;
+    table-layout: auto !important;
+    page-break-inside: auto;
+  }
+
+  table.report-header-table {
+    table-layout: fixed !important;
+  }
+
+  table[data-main-marks-table="true"] {
+    table-layout: fixed !important;
+    width: var(--report-main-table-width, 100%) !important;
+    border-collapse: collapse !important;
+  }
+
+  table.report-grading-scale-table {
+    width: var(--report-grading-table-width, 280px) !important;
+    max-width: 100% !important;
+    table-layout: fixed !important;
+    border-collapse: collapse !important;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+
+  tfoot {
+    display: table-footer-group !important;
+  }
+
+  tr {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  th, td {
+    word-break: normal !important;
+  }
+
+  img {
+    max-width: 100% !important;
+    page-break-inside: avoid !important;
+  }
+}
