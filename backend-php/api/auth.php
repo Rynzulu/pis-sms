@@ -115,6 +115,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'login') {
     $input = json_decode(file_get_contents('php://input'), true);
     $username = trim($input['username'] ?? '');
     $password = trim($input['password'] ?? '');
+    $schoolSlug = trim((string)($input['school_slug'] ?? ($input['school'] ?? '')));
+    $requestedCampusRaw = trim((string)($input['campus_id'] ?? ''));
 
     if (empty($username) || empty($password)) {
         http_response_code(400);
@@ -122,11 +124,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'login') {
         exit;
     }
 
+    $portalState = loadPhpPortalSnapshotState($db);
+    $portalGate = enforcePortalDomainAccessPhp($portalState, $schoolSlug, $requestedCampusRaw);
+    if (empty($portalGate['ok'])) {
+        http_response_code((int)($portalGate['status'] ?? 403));
+        echo json_encode($portalGate['body']);
+        exit;
+    }
+    $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+    $requestedCampus = $matchedCampus
+        ? (string)($matchedCampus['campus_id'] ?? '')
+        : (($requestedCampusRaw !== '' && strtoupper($requestedCampusRaw) !== 'ALL') ? $requestedCampusRaw : '');
+
+    $matchesCampusOrSuper = function ($u) use ($requestedCampus): bool {
+        if ($requestedCampus === '') return true;
+        $role = strtolower((string)($u['role'] ?? ''));
+        if ($role === 'superadmin') return true;
+        $privs = [];
+        if (!empty($u['privileges']) && is_string($u['privileges'])) {
+            $dec = json_decode($u['privileges'], true);
+            if (is_array($dec)) $privs = $dec;
+        } elseif (is_array($u['privileges'] ?? null)) {
+            $privs = $u['privileges'];
+        }
+        if (!empty($privs['can_manage_all_schools'])) return true;
+        $uCid = trim((string)($u['campus_id'] ?? ''));
+        return $uCid !== '' && $uCid === $requestedCampus;
+    };
+
+    $user = null;
     try {
         try {
-            $stmt = $db->prepare('SELECT id, username, password_hash, role, email, campus_id, privileges FROM users WHERE LOWER(username) = LOWER(:username) OR LOWER(email) = LOWER(:email) LIMIT 1');
+            $stmt = $db->prepare('SELECT id, username, password_hash, role, email, campus_id, privileges FROM users WHERE LOWER(username) = LOWER(:username) OR LOWER(email) = LOWER(:email)');
             $stmt->execute([':username' => $username, ':email' => $username]);
-            $user = $stmt->fetch();
+            $rows = $stmt->fetchAll() ?: [];
+            foreach ($rows as $row) {
+                if ($matchesCampusOrSuper($row)) {
+                    $user = $row;
+                    break;
+                }
+            }
         } catch (PDOException $colErr) {
             if (strpos($colErr->getMessage(), '42S22') !== false || stripos($colErr->getMessage(), 'unknown column') !== false) {
                 $stmt = $db->prepare('SELECT id, username, password_hash, role, email FROM users WHERE LOWER(username) = LOWER(:username) OR LOWER(email) = LOWER(:email) LIMIT 1');
@@ -139,9 +176,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'login') {
 
         if (!$user) {
             try {
-                $admStmt = $db->prepare("SELECT u.id, u.username, u.password_hash, u.role, u.email, u.campus_id, u.privileges FROM users u INNER JOIN students s ON s.user_id = u.id WHERE LOWER(s.admission_no) = LOWER(:adm) AND u.role = 'student' LIMIT 1");
+                $admStmt = $db->prepare("SELECT u.id, u.username, u.password_hash, u.role, u.email, u.campus_id, u.privileges FROM users u INNER JOIN students s ON s.user_id = u.id WHERE LOWER(s.admission_no) = LOWER(:adm) AND u.role = 'student'");
                 $admStmt->execute([':adm' => $username]);
-                $user = $admStmt->fetch();
+                $admRows = $admStmt->fetchAll() ?: [];
+                foreach ($admRows as $row) {
+                    if ($matchesCampusOrSuper($row)) {
+                        $user = $row;
+                        break;
+                    }
+                }
             } catch (PDOException $admErr) {
                 if (strpos($admErr->getMessage(), '42S22') !== false || stripos($admErr->getMessage(), 'unknown column') !== false) {
                     $admStmt = $db->prepare("SELECT u.id, u.username, u.password_hash, u.role, u.email FROM users u INNER JOIN students s ON s.user_id = u.id WHERE LOWER(s.admission_no) = LOWER(:adm) AND u.role = 'student' LIMIT 1");
@@ -193,7 +236,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'login') {
 
         $pwdChanged = !empty($privs['password_changed']);
         $firstAck = !empty($privs['first_login_acknowledged']);
-        $isDefaultPass = ($password === 'password123');
+        $expectedSchoolDefault = resolvePhpSchoolDefaultPassword($db, $user['campus_id'] ?? null);
+        $isDefaultPass = ($password === $expectedSchoolDefault);
         $isFirstLogin = (!$pwdChanged && !$firstAck) && ($isDefaultPass || (isset($privs['password_changed']) && $privs['password_changed'] === false));
 
         $user['password_changed'] = $pwdChanged;
@@ -395,32 +439,52 @@ function hashPhpResetOtp(string $username, string $code): string {
     return hash_hmac('sha256', strtolower(trim($username)) . '|' . trim($code), getPhpAuthSecret());
 }
 
-function findPhpUserByLoginIdentifier(PDO $db, string $identifier): ?array {
+function isPhpUserCrossCampusOrMatches(array $u, string $scopedCampusId): bool {
+    if ($scopedCampusId === '') return true;
+    $role = strtolower((string)($u['role'] ?? ''));
+    if ($role === 'superadmin') return true;
+    $privs = extractUserPrivilegesPhp($u['privileges'] ?? null);
+    if (!empty($privs['can_manage_all_schools'])) return true;
+    $uCid = trim((string)($u['campus_id'] ?? ''));
+    return $uCid !== '' && $uCid === $scopedCampusId;
+}
+
+function findPhpUserByLoginIdentifier(PDO $db, string $identifier, string $scopedCampusId = ''): ?array {
     $clean = trim($identifier);
     if ($clean === '') return null;
     try {
-        $stmt = $db->prepare('SELECT id, username, role, email, privileges FROM users WHERE LOWER(username) = LOWER(:u) OR LOWER(email) = LOWER(:e) LIMIT 1');
+        $stmt = $db->prepare('SELECT id, username, role, email, campus_id, privileges FROM users WHERE LOWER(username) = LOWER(:u) OR LOWER(email) = LOWER(:e)');
         $stmt->execute([':u' => $clean, ':e' => $clean]);
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row) return $row;
+        foreach (($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) as $row) {
+            if (isPhpUserCrossCampusOrMatches($row, $scopedCampusId)) {
+                return $row;
+            }
+        }
 
-        $admStmt = $db->prepare("SELECT u.id, u.username, u.role, u.email, u.privileges FROM users u INNER JOIN students s ON s.user_id = u.id WHERE LOWER(s.admission_no) = LOWER(:adm) AND u.role = 'student' LIMIT 1");
+        $admStmt = $db->prepare("SELECT u.id, u.username, u.role, u.email, u.campus_id, u.privileges FROM users u INNER JOIN students s ON s.user_id = u.id WHERE LOWER(s.admission_no) = LOWER(:adm) AND u.role = 'student'");
         $admStmt->execute([':adm' => $clean]);
-        $row2 = $admStmt->fetch(PDO::FETCH_ASSOC);
-        if ($row2) return $row2;
+        foreach (($admStmt->fetchAll(PDO::FETCH_ASSOC) ?: []) as $row2) {
+            if (isPhpUserCrossCampusOrMatches($row2, $scopedCampusId)) {
+                return $row2;
+            }
+        }
     } catch (Exception $e) {
         // Fallback to snapshot
     }
     $snap = loadPhpSnapshotState($db);
     foreach (($snap['users'] ?? []) as $u) {
-        if (strcasecmp((string)($u['username'] ?? ''), $clean) === 0 || (!empty($u['email']) && strcasecmp((string)$u['email'], $clean) === 0)) {
+        if (!is_array($u)) continue;
+        if ((strcasecmp((string)($u['username'] ?? ''), $clean) === 0 || (!empty($u['email']) && strcasecmp((string)$u['email'], $clean) === 0))
+            && isPhpUserCrossCampusOrMatches($u, $scopedCampusId)) {
             return $u;
         }
     }
     foreach (($snap['students'] ?? []) as $st) {
         if (!empty($st['admission_no']) && strcasecmp((string)$st['admission_no'], $clean) === 0 && !empty($st['user_id'])) {
             foreach (($snap['users'] ?? []) as $u) {
-                if ((int)($u['id'] ?? 0) === (int)$st['user_id']) return $u;
+                if (is_array($u) && (int)($u['id'] ?? 0) === (int)$st['user_id'] && isPhpUserCrossCampusOrMatches($u, $scopedCampusId)) {
+                    return $u;
+                }
             }
         }
     }
@@ -510,9 +574,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'request_email_reset') 
         exit;
     }
 
-    $targetUser = findPhpUserByLoginIdentifier($db, $identifier);
+    $schoolSlug = trim((string)($input['school_slug'] ?? ($input['school'] ?? '')));
+    $requestedCampusRaw = trim((string)($input['campus_id'] ?? ''));
     $snap = loadPhpSnapshotState($db);
-    $schoolName = (string)($snap['system_info']['school_name'] ?? 'RYN School Management System');
+    $portalGate = enforcePortalDomainAccessPhp($snap, $schoolSlug, $requestedCampusRaw);
+    if (empty($portalGate['ok'])) {
+        http_response_code((int)($portalGate['status'] ?? 403));
+        echo json_encode($portalGate['body']);
+        exit;
+    }
+    $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+    $scopedCampusId = $matchedCampus
+        ? (string)($matchedCampus['campus_id'] ?? '')
+        : (($requestedCampusRaw !== '' && strtoupper($requestedCampusRaw) !== 'ALL') ? $requestedCampusRaw : '');
+
+    $targetUser = findPhpUserByLoginIdentifier($db, $identifier, $scopedCampusId);
+    $schoolName = (string)($matchedCampus['name'] ?? ($snap['system_info']['school_name'] ?? 'RYN School Management System'));
 
     if ($targetUser && !empty($targetUser['email']) && filter_var($targetUser['email'], FILTER_VALIDATE_EMAIL)) {
         $code = (string)random_int(100000, 999999);
@@ -575,8 +652,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'confirm_email_reset') 
         exit;
     }
 
-    $targetUser = findPhpUserByLoginIdentifier($db, $identifier);
+    $schoolSlug = trim((string)($input['school_slug'] ?? ($input['school'] ?? '')));
+    $requestedCampusRaw = trim((string)($input['campus_id'] ?? ''));
     $snap = loadPhpSnapshotState($db);
+    $portalGate = enforcePortalDomainAccessPhp($snap, $schoolSlug, $requestedCampusRaw);
+    if (empty($portalGate['ok'])) {
+        http_response_code((int)($portalGate['status'] ?? 403));
+        echo json_encode($portalGate['body']);
+        exit;
+    }
+    $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+    $scopedCampusId = $matchedCampus
+        ? (string)($matchedCampus['campus_id'] ?? '')
+        : (($requestedCampusRaw !== '' && strtoupper($requestedCampusRaw) !== 'ALL') ? $requestedCampusRaw : '');
+
+    $targetUser = findPhpUserByLoginIdentifier($db, $identifier, $scopedCampusId);
     $tokens = (isset($snap['password_reset_tokens']) && is_array($snap['password_reset_tokens'])) ? $snap['password_reset_tokens'] : [];
 
     if (!$targetUser) {
@@ -639,14 +729,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'request_admin_reset') 
     $input = json_decode(file_get_contents('php://input'), true);
     $identifier = trim((string)($input['identifier'] ?? ''));
     $reason = substr(trim((string)($input['reason'] ?? '')), 0, 300);
+    $schoolSlug = trim((string)($input['school_slug'] ?? ($input['school'] ?? '')));
+    $requestedCampusRaw = trim((string)($input['campus_id'] ?? ''));
     if (strlen($identifier) < 2) {
         http_response_code(400);
         echo json_encode(['success' => false, 'message' => 'Please enter your username, email, or admission number.']);
         exit;
     }
 
-    $targetUser = findPhpUserByLoginIdentifier($db, $identifier);
     $snap = loadPhpSnapshotState($db);
+    $portalGate = enforcePortalDomainAccessPhp($snap, $schoolSlug, $requestedCampusRaw);
+    if (empty($portalGate['ok'])) {
+        http_response_code((int)($portalGate['status'] ?? 403));
+        echo json_encode($portalGate['body']);
+        exit;
+    }
+    $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+    $scopedCampusId = $matchedCampus
+        ? (string)($matchedCampus['campus_id'] ?? '')
+        : (($requestedCampusRaw !== '' && strtoupper($requestedCampusRaw) !== 'ALL') ? $requestedCampusRaw : '');
+
+    $targetUser = findPhpUserByLoginIdentifier($db, $identifier);
+    if ($targetUser && $scopedCampusId !== '' && strtolower((string)($targetUser['role'] ?? '')) !== 'superadmin' && trim((string)($targetUser['campus_id'] ?? '')) !== $scopedCampusId) {
+        $targetUser = null;
+    }
     $requests = (isset($snap['password_reset_requests']) && is_array($snap['password_reset_requests'])) ? $snap['password_reset_requests'] : [];
 
     foreach ($requests as $r) {
@@ -678,6 +784,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'request_admin_reset') 
         'source' => 'login_portal',
         'target_student_id' => $linkedStudent ? (int)$linkedStudent['student_id'] : null,
         'target_student_name' => $linkedStudent ? trim(($linkedStudent['first_name'] ?? '') . ' ' . ($linkedStudent['last_name'] ?? '')) : null,
+        'campus_id' => $scopedCampusId !== '' ? $scopedCampusId : ($targetUser['campus_id'] ?? ($linkedStudent['campus_id'] ?? null)),
         'reason' => $reason !== '' ? $reason : 'Forgot password — requested assistance via Login Portal',
         'status' => 'pending',
         'requested_at' => date('c'),
@@ -723,19 +830,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'resolve_reset_request'
     }
 
     $reqItem = $requests[$foundIdx];
+    $adminScope = resolvePhpCampusScope($db, $adminUser, null);
+    if (empty($adminScope['can_manage_all'])) {
+        $reqCid = trim((string)($reqItem['campus_id'] ?? ''));
+        if ($reqCid !== '' && !isRecordInPhpCampusScope($reqCid, $adminScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: This reset request belongs to another school.']);
+            exit;
+        }
+    }
+
     if ($resAction === 'approve') {
         if (strlen($newPassword) < 6) {
             http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'New password must be at least 6 characters.']);
             exit;
         }
-        $targetUser = !empty($reqItem['user_id'])
-            ? ['id' => (int)$reqItem['user_id']]
-            : findPhpUserByLoginIdentifier($db, (string)($reqItem['username'] ?? ($reqItem['email'] ?? '')));
+        $targetUser = null;
+        if (!empty($reqItem['user_id'])) {
+            try {
+                $tStmt = $db->prepare('SELECT id, username, role, email, campus_id, privileges FROM users WHERE id = :id LIMIT 1');
+                $tStmt->execute([':id' => (int)$reqItem['user_id']]);
+                $targetUser = $tStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            } catch (Exception $e) {}
+            if (!$targetUser && !empty($snap['users']) && is_array($snap['users'])) {
+                foreach ($snap['users'] as $su) {
+                    if (is_array($su) && (int)($su['id'] ?? 0) === (int)$reqItem['user_id']) {
+                        $targetUser = $su;
+                        break;
+                    }
+                }
+            }
+            if (!$targetUser) {
+                $targetUser = ['id' => (int)$reqItem['user_id']];
+            }
+        } else {
+            $targetUser = findPhpUserByLoginIdentifier($db, (string)($reqItem['username'] ?? ($reqItem['email'] ?? '')), empty($adminScope['can_manage_all']) ? (string)$adminScope['effective_campus_id'] : '');
+        }
         if (!$targetUser || empty($targetUser['id'])) {
             http_response_code(404);
             echo json_encode(['success' => false, 'message' => 'Target user account could not be matched.']);
             exit;
+        }
+        if (empty($adminScope['can_manage_all'])) {
+            $tRole = strtolower((string)($targetUser['role'] ?? ''));
+            $tPrivs = extractUserPrivilegesPhp($targetUser['privileges'] ?? null);
+            if ($tRole === 'superadmin' || !empty($tPrivs['can_manage_all_schools']) || !isRecordInPhpCampusScope($targetUser['campus_id'] ?? null, $adminScope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: You can only approve reset requests for users in your school.']);
+                exit;
+            }
         }
         setPhpUserPasswordAndFlags($db, (int)$targetUser['id'], $newPassword, false, false);
         if (!empty($snap['users']) && is_array($snap['users'])) {
@@ -770,7 +914,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'resolve_reset_request'
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'admin_set_password') {
-    requireRoles(['superadmin', 'admin', 'headteacher', 'deputy_headteacher']);
+    $adminUser = requireRoles(['superadmin', 'admin', 'headteacher', 'deputy_headteacher']);
     $input = json_decode(file_get_contents('php://input'), true);
     $targetUserId = (int)($input['target_user_id'] ?? 0);
     $newPassword = trim((string)($input['new_password'] ?? ''));
@@ -780,8 +924,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'admin_set_password') {
         exit;
     }
 
-    setPhpUserPasswordAndFlags($db, $targetUserId, $newPassword, true, true);
+    $adminScope = resolvePhpCampusScope($db, $adminUser, null);
     $snap = loadPhpSnapshotState($db);
+    if (empty($adminScope['can_manage_all'])) {
+        $targetRow = null;
+        try {
+            $tStmt = $db->prepare('SELECT id, role, campus_id, privileges FROM users WHERE id = :id LIMIT 1');
+            $tStmt->execute([':id' => $targetUserId]);
+            $targetRow = $tStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+        } catch (Exception $e) {}
+        if (!$targetRow && !empty($snap['users']) && is_array($snap['users'])) {
+            foreach ($snap['users'] as $su) {
+                if (is_array($su) && (int)($su['id'] ?? 0) === $targetUserId) {
+                    $targetRow = $su;
+                    break;
+                }
+            }
+        }
+        if (!$targetRow) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'message' => 'Target user not found.']);
+            exit;
+        }
+        $tRole = strtolower((string)($targetRow['role'] ?? ''));
+        $tPrivs = extractUserPrivilegesPhp($targetRow['privileges'] ?? null);
+        if ($tRole === 'superadmin' || !empty($tPrivs['can_manage_all_schools']) || !isRecordInPhpCampusScope($targetRow['campus_id'] ?? null, $adminScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: You can only update passwords for users in your school.']);
+            exit;
+        }
+    }
+
+    setPhpUserPasswordAndFlags($db, $targetUserId, $newPassword, true, true);
     if (!empty($snap['users']) && is_array($snap['users'])) {
         foreach ($snap['users'] as &$su) {
             if ((int)($su['id'] ?? 0) === $targetUserId) {
@@ -914,6 +1088,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $action === 'parent_request_admin_r
         'requested_by_name' => (string)($parentPrivs['full_name'] ?? $parentUser['username']),
         'target_student_id' => $linkedChild ? (int)$linkedChild['student_id'] : null,
         'target_student_name' => $linkedChild ? trim(($linkedChild['first_name'] ?? '') . ' ' . ($linkedChild['last_name'] ?? '')) : null,
+        'campus_id' => $targetUser['campus_id'] ?? ($linkedChild['campus_id'] ?? ($parentUser['campus_id'] ?? null)),
         'reason' => $reason !== '' ? $reason : ($targetScope === 'student' ? 'Requested by parent via Parents Portal' : 'Parent requested account reset via Parents Portal'),
         'status' => 'pending',
         'requested_at' => date('c'),
@@ -958,7 +1133,8 @@ if ($action === 'me') {
                 $firstAck = !empty($privs['first_login_acknowledged']);
                 $isFirstLogin = false;
                 if (!$pwdChanged && !$firstAck) {
-                    $isDefaultPass = $storedHash !== '' && password_verify('password123', $storedHash);
+                    $expectedSchoolDefault = resolvePhpSchoolDefaultPassword($db, $freshUser['campus_id'] ?? null);
+                    $isDefaultPass = $storedHash !== '' && password_verify($expectedSchoolDefault, $storedHash);
                     $isFirstLogin = $isDefaultPass || (isset($privs['password_changed']) && $privs['password_changed'] === false);
                 }
                 $freshUser['password_changed'] = $pwdChanged;

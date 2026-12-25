@@ -161,50 +161,92 @@ if ($action === 'branding') {
     try {
         $database = new Database();
         $db = $database->connect(false);
+        $snapState = loadPhpPortalSnapshotState($db);
+        $schoolQuery = trim((string)($_GET['school'] ?? ''));
+        $campusQuery = trim((string)($_GET['campus_id'] ?? ''));
+        $portalGate = enforcePortalDomainAccessPhp($snapState, $schoolQuery, $campusQuery);
+        if (empty($portalGate['ok'])) {
+            http_response_code((int)($portalGate['status'] ?? 403));
+            echo json_encode(array_merge($portalGate['body'] ?? ['success' => false], [
+                'db_connected' => true,
+            ]));
+            exit;
+        }
+
+        $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+        $isDirectSchoolPortal = (bool)(
+            $matchedCampus &&
+            (!empty($portalGate['target']['matched_by_custom_domain']) || $schoolQuery !== '' || empty($portalGate['main_access']['allowed']))
+        );
+
+        $baseSi = (isset($snapState['system_info']) && is_array($snapState['system_info'])) ? $snapState['system_info'] : [];
+        $allCampuses = is_array($snapState['campuses'] ?? null) ? $snapState['campuses'] : [];
+        $visibleCampuses = ($isDirectSchoolPortal && $matchedCampus) ? [$matchedCampus] : $allCampuses;
+        $tenants = [];
+        foreach ($visibleCampuses as $c) {
+            if (!is_array($c)) continue;
+            $tenants[] = [
+                'campus_id' => (string)($c['campus_id'] ?? ''),
+                'name' => (string)($c['name'] ?? 'School'),
+                'code' => (string)($c['code'] ?? ''),
+                'portal_slug' => getCampusPortalSlugPhp($c),
+                'motto' => $c['motto'] ?? null,
+                'logo_url' => $c['logo_url'] ?? null,
+                'logo_removed' => !empty($c['logo_removed']),
+                'scenery_photo_enabled' => array_key_exists('scenery_photo_enabled', $c) ? (bool)$c['scenery_photo_enabled'] : true,
+                'academic_year' => $c['academic_year'] ?? ($baseSi['academic_year'] ?? null),
+            ];
+        }
+
         $sysInfo = null;
-        try {
-            $snapStmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
-            $snapRow = $snapStmt ? $snapStmt->fetch(PDO::FETCH_ASSOC) : null;
-            if ($snapRow && !empty($snapRow['state_json'])) {
-                $snapData = json_decode($snapRow['state_json'], true);
-                if (is_array($snapData) && !empty($snapData['system_info']) && is_array($snapData['system_info'])) {
-                    $si = $snapData['system_info'];
-                    $sysInfo = [
-                        'school_name' => $si['school_name'] ?? null,
-                        'motto' => $si['motto'] ?? null,
-                        'logo_url' => $si['logo_url'] ?? null,
-                        'academic_year' => $si['academic_year'] ?? null,
-                        'center_no' => $si['center_no'] ?? null,
-                    ];
-                }
-            }
-        } catch (Exception $e) {
-            // Snapshot table may not exist yet on fresh DB
+        if ($matchedCampus) {
+            $sceneryEnabled = array_key_exists('scenery_photo_enabled', $matchedCampus)
+                ? (bool)$matchedCampus['scenery_photo_enabled']
+                : (!array_key_exists('scenery_photo_enabled', $baseSi) || (bool)$baseSi['scenery_photo_enabled']);
+            $sysInfo = [
+                'school_name' => $matchedCampus['name'] ?? ($baseSi['school_name'] ?? null),
+                'motto' => $matchedCampus['motto'] ?? ($baseSi['motto'] ?? null),
+                'logo_url' => !empty($matchedCampus['logo_removed']) ? '' : ($matchedCampus['logo_url'] ?? ($baseSi['logo_url'] ?? null)),
+                'logo_removed' => !empty($matchedCampus['logo_removed']),
+                'scenery_photo_enabled' => $sceneryEnabled,
+                'academic_year' => $matchedCampus['academic_year'] ?? ($baseSi['academic_year'] ?? null),
+                'center_no' => $matchedCampus['center_no'] ?? ($baseSi['center_no'] ?? null),
+            ];
+        } elseif (!empty($baseSi)) {
+            $sysInfo = [
+                'school_name' => $baseSi['school_name'] ?? null,
+                'motto' => $baseSi['motto'] ?? null,
+                'logo_url' => !empty($baseSi['logo_removed']) ? '' : ($baseSi['logo_url'] ?? null),
+                'logo_removed' => !empty($baseSi['logo_removed']),
+                'scenery_photo_enabled' => !array_key_exists('scenery_photo_enabled', $baseSi) || (bool)$baseSi['scenery_photo_enabled'],
+                'academic_year' => $baseSi['academic_year'] ?? null,
+                'center_no' => $baseSi['center_no'] ?? null,
+            ];
+        } elseif (!empty($allCampuses)) {
+            $first = $allCampuses[0];
+            $sysInfo = [
+                'school_name' => $first['name'] ?? null,
+                'motto' => $first['motto'] ?? null,
+                'scenery_photo_enabled' => !array_key_exists('scenery_photo_enabled', $first) || (bool)$first['scenery_photo_enabled'],
+            ];
         }
-        if (!$sysInfo) {
-            try {
-                $cStmt = $db->query("SELECT name, motto FROM campuses ORDER BY name ASC LIMIT 1");
-                $campus = $cStmt ? $cStmt->fetch(PDO::FETCH_ASSOC) : null;
-                if ($campus) {
-                    $sysInfo = [
-                        'school_name' => $campus['name'],
-                        'motto' => $campus['motto'],
-                    ];
-                }
-            } catch (Exception $e) {
-                // Campuses table may not exist yet before schema.sql import
-            }
-        }
+
         echo json_encode([
             'success' => true,
             'db_connected' => true,
+            'is_direct_school_portal' => $isDirectSchoolPortal,
+            'resolved_campus_id' => $matchedCampus ? (string)($matchedCampus['campus_id'] ?? '') : null,
+            'resolved_school_slug' => $matchedCampus ? getCampusPortalSlugPhp($matchedCampus) : null,
+            'scenery_photo_enabled' => $sysInfo ? (!array_key_exists('scenery_photo_enabled', $sysInfo) || (bool)$sysInfo['scenery_photo_enabled']) : true,
             'system_info' => $sysInfo,
+            'tenants' => $tenants,
         ]);
     } catch (Throwable $e) {
         echo json_encode([
             'success' => true,
             'db_connected' => false,
             'system_info' => null,
+            'tenants' => [],
         ]);
     }
     exit;
@@ -485,7 +527,7 @@ if ($action === 'pull') {
                     }
                     // Always prefer authoritative JSON snapshot for rich/non-relational config fields
                     foreach ([
-                        'system_info', 'active_campus_id', 'academic_years', 'batches', 'subjects',
+                        'system_info', 'campuses', 'active_campus_id', 'academic_years', 'batches', 'subjects',
                         'grading_scales', 'assessment_columns', 'assessment_columns_customized',
                         'result_lock', 'school_sections', 'role_permissions', 'zambia_publications',
                         'finance_settings'
@@ -504,12 +546,32 @@ if ($action === 'pull') {
                             'online_exams', 'online_exam_submissions', 'syllabus_topics',
                             'student_topic_progress', 'jolly_phonics_plans', 'student_remarks',
                             'live_lessons', 'live_lesson_attendance', 'live_lesson_join_requests',
-                            'grade_resource_attachments', 'shared_whiteboard', 'deleted_classes'
+                            'grade_resource_attachments', 'shared_whiteboard', 'deleted_classes',
+                            'inventory_movements', 'store_requisitions', 'transport_attendance',
+                            'vehicle_maintenance', 'school_budgets', 'department_activities', 'lesson_plans'
                         ];
                         foreach ($staffExtraKeys as $k) {
                             if (array_key_exists($k, $snapData)) {
                                 $result[$k] = $snapData[$k];
                             }
+                        }
+                        // Confidential counselling records: only return to admins or explicitly authorized guidance counselors
+                        $pullPrivs = is_array($authUser['privileges'] ?? null) ? $authUser['privileges'] : [];
+                        if (empty($pullPrivs) && !empty($authUser['id']) && is_array($snapData['users'] ?? null)) {
+                            foreach ($snapData['users'] as $pu) {
+                                if (is_array($pu) && (int)($pu['id'] ?? 0) === (int)$authUser['id'] && is_array($pu['privileges'] ?? null)) {
+                                    $pullPrivs = $pu['privileges'];
+                                    break;
+                                }
+                            }
+                        }
+                        $canPullGuidance = in_array($userRole, $adminRoles, true)
+                            || !empty($pullPrivs['can_access_guidance'])
+                            || (($pullPrivs['role_preset'] ?? '') === 'guidance_counselor');
+                        if ($canPullGuidance && isset($snapData['counselling_records']) && is_array($snapData['counselling_records'])) {
+                            $result['counselling_records'] = $snapData['counselling_records'];
+                        } else {
+                            unset($result['counselling_records']);
                         }
                         if (in_array($userRole, $adminRoles, true) && !empty($snapData['password_reset_requests']) && is_array($snapData['password_reset_requests'])) {
                             $result['password_reset_requests'] = $snapData['password_reset_requests'];
@@ -596,6 +658,8 @@ if ($action === 'pull') {
                             unset($rss);
                         }
                     } else {
+                        // Never expose confidential staff-only counselling records to student/parent accounts
+                        unset($result['counselling_records']);
                         // Scope snapshot-only educational fields strictly to this student/parent's class or student IDs
                         $stuIdSet = array_flip($studentIds);
                         $clsIdSet = array_flip($classIds);
@@ -855,18 +919,182 @@ if ($action === 'pull') {
             }
         }
 
-        // Multi-campus isolation for non-superadmin staff accounts assigned to a campus_id
+        // Multi-campus isolation & workspace switching (Superadmins can pass ?campus_id=<id|ALL>)
         $authPrivs = is_array($authUser['privileges'] ?? null) ? $authUser['privileges'] : [];
+        if (empty($authPrivs) && !empty($authUser['id'])) {
+            $lookupUsers = !empty($result['users']) && is_array($result['users'])
+                ? $result['users']
+                : (!empty($snapData['users']) && is_array($snapData['users']) ? $snapData['users'] : []);
+            foreach ($lookupUsers as $lu) {
+                if (is_array($lu) && (int)($lu['id'] ?? 0) === (int)$authUser['id'] && is_array($lu['privileges'] ?? null)) {
+                    $authPrivs = $lu['privileges'];
+                    break;
+                }
+            }
+        }
         $canManageAll = (($authUser['role'] ?? '') === 'superadmin') || !empty($authPrivs['can_manage_all_schools']);
-        $scopedCampusId = (!$canManageAll && !empty($authUser['campus_id'])) ? (string)$authUser['campus_id'] : null;
-        if ($isStaff && $scopedCampusId !== null) {
-            foreach (['classes', 'students', 'teachers', 'fees', 'marks', 'subject_scores', 'attendance', 'timetable', 'online_exams', 'learning_materials', 'fee_transactions'] as $scKey) {
-                if (!empty($result[$scKey]) && is_array($result[$scKey])) {
-                    $result[$scKey] = array_values(array_filter($result[$scKey], function ($row) use ($scopedCampusId) {
-                        $rowCid = (string)($row['campus_id'] ?? '');
-                        return $rowCid === '' || $rowCid === $scopedCampusId;
+        $allCampuses = is_array($result['campuses'] ?? null) ? $result['campuses'] : [];
+        $primaryCampusId = !empty($allCampuses[0]['campus_id']) ? (string)$allCampuses[0]['campus_id'] : 'campus_sec';
+        $requestedCampus = trim((string)($_GET['campus_id'] ?? ''));
+
+        if ($canManageAll) {
+            $effectiveCampusId = ($requestedCampus !== '' && strtoupper($requestedCampus) !== 'ALL') ? $requestedCampus : 'ALL';
+        } else {
+            $assignedCid = trim((string)($authUser['campus_id'] ?? ''));
+            $effectiveCampusId = ($assignedCid !== '' && strtoupper($assignedCid) !== 'ALL') ? $assignedCid : $primaryCampusId;
+        }
+        $allowUnassigned = count($allCampuses) <= 1;
+
+        if ($isStaff) {
+            $result['active_campus_id'] = ($effectiveCampusId === 'ALL') ? 'all' : $effectiveCampusId;
+            if ($effectiveCampusId !== 'ALL') {
+                if (!empty($result['users']) && is_array($result['users'])) {
+                    $result['users'] = array_values(array_filter($result['users'], function ($u) use ($canManageAll, $effectiveCampusId, $allowUnassigned) {
+                        if (!is_array($u)) return false;
+                        $uRole = strtolower((string)($u['role'] ?? ''));
+                        $uPrivs = is_array($u['privileges'] ?? null) ? $u['privileges'] : [];
+                        $uIsCross = ($uRole === 'superadmin') || !empty($uPrivs['can_manage_all_schools']);
+                        if ($uIsCross) return $canManageAll;
+                        $uCid = trim((string)($u['campus_id'] ?? ''));
+                        if ($uCid === '') return $allowUnassigned;
+                        return $uCid === $effectiveCampusId;
                     }));
                 }
+
+                $strictScopedKeys = [
+                    'academic_years', 'batches', 'classes', 'deleted_classes', 'teachers', 'students',
+                    'subject_assignments', 'attendance', 'marks', 'subject_scores', 'student_electives',
+                    'graduation_records', 'exams', 'exam_marks', 'fees', 'fee_structures', 'fee_transactions',
+                    'fee_reminders', 'staff_payroll_profiles', 'payslips', 'quickbooks_sync_logs',
+                    'timetable', 'vehicles', 'routes', 'transport_assignments', 'hostel_blocks',
+                    'hostel_rooms', 'hostel_allocations', 'exeat_permits', 'meal_cards', 'meal_logs',
+                    'weekly_meal_marking', 'learning_materials', 'homework_submissions', 'online_exams',
+                    'online_exam_submissions', 'syllabus_topics', 'student_topic_progress',
+                    'grade_resource_attachments', 'live_lessons', 'live_lesson_attendance',
+                    'live_lesson_join_requests', 'jolly_phonics_plans', 'notices', 'student_admissions',
+                    'password_reset_requests', 'login_audit_logs', 'result_download_logs',
+                    'counselling_records', 'inventory_movements', 'store_requisitions',
+                    'transport_attendance', 'vehicle_maintenance', 'school_budgets',
+                    'department_activities', 'lesson_plans'
+                ];
+                foreach ($strictScopedKeys as $scKey) {
+                    if (!empty($result[$scKey]) && is_array($result[$scKey])) {
+                        $result[$scKey] = array_values(array_filter($result[$scKey], function ($row) use ($effectiveCampusId, $allowUnassigned) {
+                            if (!is_array($row)) return false;
+                            $rowCid = trim((string)($row['campus_id'] ?? ($row['school_id'] ?? '')));
+                            if ($rowCid === '') return $allowUnassigned;
+                            if (strtoupper($rowCid) === 'ALL') return false;
+                            return $rowCid === $effectiveCampusId;
+                        }));
+                    }
+                }
+                foreach (['subjects', 'academic_pathways', 'subject_combinations', 'school_sections', 'calendar_events'] as $globalScopedKey) {
+                    if (!empty($result[$globalScopedKey]) && is_array($result[$globalScopedKey])) {
+                        $result[$globalScopedKey] = array_values(array_filter($result[$globalScopedKey], function ($row) use ($effectiveCampusId, $allowUnassigned) {
+                            if (!is_array($row)) return false;
+                            $rowCid = trim((string)($row['campus_id'] ?? ($row['school_id'] ?? '')));
+                            if ($rowCid === '') return $allowUnassigned;
+                            if (strtoupper($rowCid) === 'ALL') return true;
+                            return $rowCid === $effectiveCampusId;
+                        }));
+                    }
+                }
+
+                // Overlay selected school settings & branding onto system_info
+                $targetCampus = null;
+                foreach ($allCampuses as $cItem) {
+                    if (is_array($cItem) && (string)($cItem['campus_id'] ?? '') === $effectiveCampusId) {
+                        $targetCampus = $cItem;
+                        break;
+                    }
+                }
+                if (is_array($targetCampus)) {
+                    $isPrimaryTarget = ($effectiveCampusId === $primaryCampusId);
+                    $baseSi = is_array($result['system_info'] ?? null) ? $result['system_info'] : [];
+                    $overlaidSi = $isPrimaryTarget ? $baseSi : [];
+                    $overlaidSi['school_name'] = $targetCampus['name'] ?? ($isPrimaryTarget ? ($baseSi['school_name'] ?? 'School Portal') : 'School Portal');
+                    foreach (['motto', 'address', 'phone', 'email', 'website', 'center_no', 'principal_name', 'principal_title', 'exam_officer_name', 'logo_url', 'academic_year', 'current_term', 'next_term_begins', 'currency_symbol', 'currency_code'] as $siField) {
+                        if (array_key_exists($siField, $targetCampus)) {
+                            $overlaidSi[$siField] = $targetCampus[$siField];
+                        }
+                    }
+                    if (array_key_exists('logo_removed', $targetCampus)) {
+                        $overlaidSi['logo_removed'] = (bool)$targetCampus['logo_removed'];
+                    }
+                    if (array_key_exists('scenery_photo_enabled', $targetCampus)) {
+                        $overlaidSi['scenery_photo_enabled'] = (bool)$targetCampus['scenery_photo_enabled'];
+                    }
+                    if (!empty($baseSi['main_domain']) && $canManageAll) {
+                        $overlaidSi['main_domain'] = $baseSi['main_domain'];
+                    }
+                    $overlaidSi['facilities'] = [
+                        'has_transport' => array_key_exists('has_transport_service', $targetCampus) ? (bool)$targetCampus['has_transport_service'] : ($isPrimaryTarget ? ($baseSi['facilities']['has_transport'] ?? true) : true),
+                        'has_meals' => array_key_exists('has_meal_card_service', $targetCampus) ? (bool)$targetCampus['has_meal_card_service'] : ($isPrimaryTarget ? ($baseSi['facilities']['has_meals'] ?? true) : true),
+                        'has_boarding' => array_key_exists('has_boarding_service', $targetCampus) ? (bool)$targetCampus['has_boarding_service'] : ($isPrimaryTarget ? ($baseSi['facilities']['has_boarding'] ?? false) : false),
+                    ];
+                    foreach ([
+                        'report_font_scale', 'report_layout_config', 'class_report_layouts',
+                        'marks_calculation_criteria', 'class_marks_calculation_criteria', 'grading_policies',
+                        'term_assessment_columns', 'term_report_columns', 'class_term_report_columns',
+                        'term_secondary_columns', 'class_term_secondary_columns',
+                        'term_report_rows_config', 'class_term_report_rows_config',
+                        'timetable_slots', 'class_timetable_slots'
+                    ] as $layoutField) {
+                        if (array_key_exists($layoutField, $targetCampus)) {
+                            $overlaidSi[$layoutField] = $targetCampus[$layoutField];
+                        }
+                    }
+                    $result['system_info'] = $overlaidSi;
+                    if (!empty($targetCampus['grading_scales']) && is_array($targetCampus['grading_scales'])) {
+                        $result['grading_scales'] = $targetCampus['grading_scales'];
+                    }
+                    if (array_key_exists('assessment_columns', $targetCampus) && is_array($targetCampus['assessment_columns'])) {
+                        $result['assessment_columns'] = $targetCampus['assessment_columns'];
+                    }
+                    if (array_key_exists('assessment_columns_customized', $targetCampus)) {
+                        $result['assessment_columns_customized'] = (bool)$targetCampus['assessment_columns_customized'];
+                    }
+                    if (!empty($targetCampus['result_lock']) && is_array($targetCampus['result_lock'])) {
+                        $result['result_lock'] = $targetCampus['result_lock'];
+                    } elseif (!$isPrimaryTarget) {
+                        $result['result_lock'] = ['locked_for_learners' => false, 'locked_message' => 'Results are currently under administrative review.'];
+                    }
+                    if (!empty($targetCampus['finance_settings']) && is_array($targetCampus['finance_settings'])) {
+                        $result['finance_settings'] = $targetCampus['finance_settings'];
+                    } elseif (!$isPrimaryTarget) {
+                        $result['finance_settings'] = ['currency_code' => $targetCampus['currency_code'] ?? 'ZMW'];
+                    }
+                    if (!empty($targetCampus['shared_whiteboard']) && is_array($targetCampus['shared_whiteboard'])) {
+                        $result['shared_whiteboard'] = $targetCampus['shared_whiteboard'];
+                    }
+                    if (!empty($targetCampus['auto_sms_rules']) && is_array($targetCampus['auto_sms_rules'])) {
+                        $result['auto_sms_rules'] = $targetCampus['auto_sms_rules'];
+                    }
+                }
+            } elseif (!empty($result['users']) && is_array($result['users']) && !$canManageAll) {
+                $result['users'] = array_values(array_filter($result['users'], function ($u) {
+                    if (!is_array($u)) return false;
+                    $uRole = strtolower((string)($u['role'] ?? ''));
+                    $uPrivs = is_array($u['privileges'] ?? null) ? $u['privileges'] : [];
+                    return ($uRole !== 'superadmin') && empty($uPrivs['can_manage_all_schools']);
+                }));
+            }
+
+            if (!$canManageAll && !empty($result['campuses']) && is_array($result['campuses'])) {
+                $result['campuses'] = array_values(array_filter($result['campuses'], fn($c) => is_array($c) && (string)($c['campus_id'] ?? '') === $effectiveCampusId));
+            }
+        }
+        if (!$canManageAll) {
+            if (is_array($result['system_info'] ?? null)) {
+                unset($result['system_info']['main_domain']);
+            }
+            if (!empty($result['campuses']) && is_array($result['campuses'])) {
+                foreach ($result['campuses'] as &$cpItem) {
+                    if (is_array($cpItem)) {
+                        unset($cpItem['custom_domain']);
+                    }
+                }
+                unset($cpItem);
             }
         }
 
@@ -875,6 +1103,7 @@ if ($action === 'pull') {
             'success' => true,
             'initialized' => $isInitialized,
             'source' => 'mysql',
+            'effective_campus_id' => $effectiveCampusId,
             'results_locked' => $resultsLockedForLearners,
             'data' => $result,
             'updated_at' => $snapUpdatedAt,
@@ -917,6 +1146,198 @@ if ($action === 'push' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($prevSnapRow && !empty($prevSnapRow['state_json'])) {
                 $prevSnapData = json_decode($prevSnapRow['state_json'], true);
                 if (is_array($prevSnapData)) {
+                    $pushUserPrivs = is_array($authUser['privileges'] ?? null) ? $authUser['privileges'] : [];
+                    if (empty($pushUserPrivs) && !empty($authUser['id']) && is_array($prevSnapData['users'] ?? null)) {
+                        foreach ($prevSnapData['users'] as $pu) {
+                            if (is_array($pu) && (int)($pu['id'] ?? 0) === (int)$authUser['id'] && is_array($pu['privileges'] ?? null)) {
+                                $pushUserPrivs = $pu['privileges'];
+                                break;
+                            }
+                        }
+                    }
+                    $isCrossTenantPush = (($authUser['role'] ?? '') === 'superadmin') || !empty($pushUserPrivs['can_manage_all_schools']);
+                    $primaryCampusPhp = !empty($prevSnapData['campuses'][0]['campus_id'])
+                        ? (string)$prevSnapData['campuses'][0]['campus_id']
+                        : (!empty($payload['campuses'][0]['campus_id']) ? (string)$payload['campuses'][0]['campus_id'] : 'campus_sec');
+                    $reqPushCampus = trim((string)($payload['active_campus_id'] ?? ''));
+                    if ($isCrossTenantPush) {
+                        $effectivePushCampus = ($reqPushCampus !== '' && strtoupper($reqPushCampus) !== 'ALL') ? $reqPushCampus : 'ALL';
+                    } else {
+                        $assignedPushCid = trim((string)($authUser['campus_id'] ?? ''));
+                        $effectivePushCampus = ($assignedPushCid !== '' && strtoupper($assignedPushCid) !== 'ALL') ? $assignedPushCid : $primaryCampusPhp;
+                    }
+                    // Never persist one client's active workspace selection as a forced global active_campus_id
+                    $snapshotPayload['active_campus_id'] = !empty($prevSnapData['active_campus_id']) ? (string)$prevSnapData['active_campus_id'] : 'all';
+
+                    if (!$isCrossTenantPush) {
+                        if (is_array($snapshotPayload['system_info'] ?? null)) {
+                            $prevMainDomain = (string)($prevSnapData['system_info']['main_domain'] ?? '');
+                            $snapshotPayload['system_info']['main_domain'] = $prevMainDomain;
+                        }
+                    } else {
+                        if (is_array($snapshotPayload['system_info'] ?? null) && array_key_exists('main_domain', $snapshotPayload['system_info'])) {
+                            $snapshotPayload['system_info']['main_domain'] = implode(', ', parseDomainListPhp((string)$snapshotPayload['system_info']['main_domain']));
+                        }
+                    }
+
+                    // Preserve other tenants' campuses & records when pushing inside a specific campus
+                    if ($effectivePushCampus !== 'ALL') {
+                        $prevCampusesList = is_array($prevSnapData['campuses'] ?? null) ? $prevSnapData['campuses'] : [];
+                        $incCampusesList = is_array($snapshotPayload['campuses'] ?? null) ? $snapshotPayload['campuses'] : [];
+                        $mergedCampusesMap = [];
+                        foreach ($prevCampusesList as $pc) {
+                            if (is_array($pc) && !empty($pc['campus_id'])) {
+                                $mergedCampusesMap[(string)$pc['campus_id']] = $pc;
+                            }
+                        }
+                        foreach ($incCampusesList as $sc) {
+                            if (!is_array($sc) || empty($sc['campus_id'])) continue;
+                            $cidKey = (string)$sc['campus_id'];
+                            if ($cidKey !== $effectivePushCampus && (!$isCrossTenantPush || isset($mergedCampusesMap[$cidKey]))) {
+                                continue;
+                            }
+                            if (!$isCrossTenantPush) {
+                                $prevC = $mergedCampusesMap[$cidKey] ?? null;
+                                if ($prevC && array_key_exists('custom_domain', $prevC)) {
+                                    $sc['custom_domain'] = $prevC['custom_domain'];
+                                } else {
+                                    unset($sc['custom_domain']);
+                                }
+                            } elseif (array_key_exists('custom_domain', $sc)) {
+                                $sc['custom_domain'] = implode(', ', parseDomainListPhp((string)$sc['custom_domain']));
+                            }
+                            if (array_key_exists('portal_slug', $sc)) {
+                                $normSlug = normalizePortalSlugPhp((string)$sc['portal_slug']);
+                                $sc['portal_slug'] = $normSlug !== '' ? $normSlug : getCampusPortalSlugPhp($sc);
+                            }
+                            $mergedCampusesMap[$cidKey] = isset($mergedCampusesMap[$cidKey]) ? array_merge($mergedCampusesMap[$cidKey], $sc) : $sc;
+                        }
+                        // Stamp incoming settings onto the target campus record
+                        if (isset($mergedCampusesMap[$effectivePushCampus])) {
+                            $targetC = $mergedCampusesMap[$effectivePushCampus];
+                            $incSi = is_array($snapshotPayload['system_info'] ?? null) ? $snapshotPayload['system_info'] : [];
+                            if (!empty($incSi)) {
+                                if (!empty($incSi['school_name'])) $targetC['name'] = $incSi['school_name'];
+                                foreach (['motto', 'address', 'phone', 'email', 'website', 'center_no', 'principal_name', 'principal_title', 'exam_officer_name', 'logo_url', 'academic_year', 'current_term', 'next_term_begins', 'currency_symbol', 'currency_code'] as $siF) {
+                                    if (array_key_exists($siF, $incSi)) $targetC[$siF] = $incSi[$siF];
+                                }
+                                if (array_key_exists('logo_removed', $incSi) && $isCrossTenantPush) {
+                                    $targetC['logo_removed'] = (bool)$incSi['logo_removed'];
+                                }
+                                if (array_key_exists('scenery_photo_enabled', $incSi)) {
+                                    $targetC['scenery_photo_enabled'] = (bool)$incSi['scenery_photo_enabled'];
+                                }
+                                if (!empty($incSi['facilities']) && is_array($incSi['facilities'])) {
+                                    $targetC['has_transport_service'] = (bool)($incSi['facilities']['has_transport'] ?? true);
+                                    $targetC['has_meal_card_service'] = (bool)($incSi['facilities']['has_meals'] ?? true);
+                                    $targetC['has_boarding_service'] = (bool)($incSi['facilities']['has_boarding'] ?? false);
+                                }
+                            }
+                            foreach (['grading_scales', 'assessment_columns', 'assessment_columns_customized', 'result_lock', 'finance_settings', 'shared_whiteboard', 'auto_sms_rules'] as $cfgF) {
+                                if (array_key_exists($cfgF, $snapshotPayload)) {
+                                    $targetC[$cfgF] = $snapshotPayload[$cfgF];
+                                }
+                            }
+                            $mergedCampusesMap[$effectivePushCampus] = $targetC;
+                        }
+                        $snapshotPayload['campuses'] = array_values($mergedCampusesMap);
+
+                        // Do not overwrite root primary school system_info/settings when pushing from a secondary tenant
+                        if ($effectivePushCampus !== $primaryCampusPhp) {
+                            $prevSysInfo = is_array($prevSnapData['system_info'] ?? null) ? $prevSnapData['system_info'] : [];
+                            if ($isCrossTenantPush && is_array($snapshotPayload['system_info'] ?? null) && array_key_exists('main_domain', $snapshotPayload['system_info'])) {
+                                $prevSysInfo['main_domain'] = $snapshotPayload['system_info']['main_domain'];
+                            }
+                            $snapshotPayload['system_info'] = $prevSysInfo;
+                            foreach (['grading_scales', 'assessment_columns', 'assessment_columns_customized', 'result_lock', 'finance_settings', 'shared_whiteboard', 'auto_sms_rules'] as $cfgF) {
+                                if (array_key_exists($cfgF, $prevSnapData)) {
+                                    $snapshotPayload[$cfgF] = $prevSnapData[$cfgF];
+                                } else {
+                                    unset($snapshotPayload[$cfgF]);
+                                }
+                            }
+                        }
+
+                        // Preserve cross-campus users and other tenants' users in snapshot
+                        if (is_array($prevSnapData['users'] ?? null) && is_array($snapshotPayload['users'] ?? null)) {
+                            $mergedUsersMap = [];
+                            foreach ($prevSnapData['users'] as $pu) {
+                                if (!is_array($pu) || empty($pu['id'])) continue;
+                                $pRole = strtolower((string)($pu['role'] ?? ''));
+                                $pPrivs = is_array($pu['privileges'] ?? null) ? $pu['privileges'] : [];
+                                $pIsCross = ($pRole === 'superadmin') || !empty($pPrivs['can_manage_all_schools']);
+                                $pCid = trim((string)($pu['campus_id'] ?? ''));
+                                if ($pIsCross || ($pCid !== '' && $pCid !== $effectivePushCampus)) {
+                                    $mergedUsersMap[(int)$pu['id']] = $pu;
+                                }
+                            }
+                            foreach ($snapshotPayload['users'] as $iu) {
+                                if (!is_array($iu) || empty($iu['id'])) continue;
+                                $uidKey = (int)$iu['id'];
+                                $iRole = strtolower((string)($iu['role'] ?? ''));
+                                $iPrivs = is_array($iu['privileges'] ?? null) ? $iu['privileges'] : [];
+                                $iIsCross = ($iRole === 'superadmin') || !empty($iPrivs['can_manage_all_schools']);
+                                if ($iIsCross && !$isCrossTenantPush) continue;
+                                if (isset($mergedUsersMap[$uidKey]) && !$isCrossTenantPush) continue;
+                                if (!$iIsCross && empty($iu['campus_id'])) {
+                                    $iu['campus_id'] = $effectivePushCampus;
+                                }
+                                $mergedUsersMap[$uidKey] = $iu;
+                            }
+                            $snapshotPayload['users'] = array_values($mergedUsersMap);
+                        }
+
+                        // Preserve other tenants' operational records in snapshot collections
+                        $tenantMergeKeys = [
+                            'academic_years', 'batches', 'classes', 'teachers', 'students', 'subject_assignments',
+                            'attendance', 'marks', 'subject_scores', 'student_electives', 'exams', 'exam_marks',
+                            'fees', 'fee_structures', 'fee_transactions', 'fee_reminders', 'staff_payroll_profiles',
+                            'payslips', 'timetable', 'vehicles', 'routes', 'transport_assignments', 'hostel_blocks',
+                            'hostel_rooms', 'hostel_allocations', 'exeat_permits', 'meal_cards', 'meal_logs',
+                            'weekly_meal_marking', 'learning_materials', 'homework_submissions', 'online_exams',
+                            'online_exam_submissions', 'syllabus_topics', 'student_topic_progress',
+                            'grade_resource_attachments', 'live_lessons', 'jolly_phonics_plans', 'notices',
+                            'student_admissions', 'graduation_records',
+                            'counselling_records', 'inventory_movements', 'store_requisitions',
+                            'transport_attendance', 'vehicle_maintenance', 'school_budgets',
+                            'department_activities', 'lesson_plans'
+                        ];
+                        foreach ($tenantMergeKeys as $tKey) {
+                            if (!is_array($prevSnapData[$tKey] ?? null) || !is_array($snapshotPayload[$tKey] ?? null)) continue;
+                            $otherRows = array_values(array_filter($prevSnapData[$tKey], function ($r) use ($effectivePushCampus) {
+                                $rcid = trim((string)($r['campus_id'] ?? ($r['school_id'] ?? '')));
+                                return $rcid !== '' && strtoupper($rcid) !== 'ALL' && $rcid !== $effectivePushCampus;
+                            }));
+                            $ownRows = [];
+                            foreach ($snapshotPayload[$tKey] as $ir) {
+                                if (!is_array($ir)) continue;
+                                $rcid = trim((string)($ir['campus_id'] ?? ($ir['school_id'] ?? '')));
+                                if ($rcid !== '' && strtoupper($rcid) !== 'ALL' && $rcid !== $effectivePushCampus) continue;
+                                if ($rcid === '') $ir['campus_id'] = $effectivePushCampus;
+                                $ownRows[] = $ir;
+                            }
+                            $snapshotPayload[$tKey] = array_merge($otherRows, $ownRows);
+                        }
+                    } elseif (is_array($snapshotPayload['campuses'] ?? null)) {
+                        foreach ($snapshotPayload['campuses'] as &$sc) {
+                            if (!is_array($sc)) continue;
+                            if ($isCrossTenantPush && array_key_exists('custom_domain', $sc)) {
+                                $sc['custom_domain'] = implode(', ', parseDomainListPhp((string)$sc['custom_domain']));
+                            }
+                            if (array_key_exists('portal_slug', $sc)) {
+                                $normSlug = normalizePortalSlugPhp((string)$sc['portal_slug']);
+                                $sc['portal_slug'] = $normSlug !== '' ? $normSlug : getCampusPortalSlugPhp($sc);
+                            }
+                        }
+                        unset($sc);
+                    }
+                    // Preserve confidential counselling records if the pushing user lacks guidance authorization
+                    $isGuidancePushAuthorized = in_array(strtolower((string)($authUser['role'] ?? '')), $adminRoles, true)
+                        || !empty($pushUserPrivs['can_access_guidance'])
+                        || (($pushUserPrivs['role_preset'] ?? '') === 'guidance_counselor');
+                    if (!$isGuidancePushAuthorized && array_key_exists('counselling_records', $prevSnapData)) {
+                        $snapshotPayload['counselling_records'] = $prevSnapData['counselling_records'];
+                    }
                     if (!empty($prevSnapData['password_reset_tokens'])) {
                         $snapshotPayload['password_reset_tokens'] = $prevSnapData['password_reset_tokens'];
                     }
@@ -1284,7 +1705,16 @@ if ($action === 'push' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                                              VALUES (:id, :un, :ph, :rl, :em, :cid, :priv)
                                              ON DUPLICATE KEY UPDATE username = VALUES(username), role = VALUES(role), email = VALUES(email), campus_id = VALUES(campus_id), privileges = VALUES(privileges)");
                 $validRoles = ['superadmin', 'admin', 'headteacher', 'deputy_headteacher', 'senior_teacher', 'teacher', 'student', 'parent'];
-                $defaultPassHash = null;
+                $defaultPassHashesByCampus = [];
+                $campusNameMap = [];
+                if (!empty($payload['campuses']) && is_array($payload['campuses'])) {
+                    foreach ($payload['campuses'] as $cpItem) {
+                        if (!empty($cpItem['campus_id']) && !empty($cpItem['name'])) {
+                            $campusNameMap[(string)$cpItem['campus_id']] = (string)$cpItem['name'];
+                        }
+                    }
+                }
+                $fallbackSchoolName = (string)($payload['system_info']['school_name'] ?? ($payload['campuses'][0]['name'] ?? 'RYN ACADEMY'));
 
                 foreach ($payload['users'] as $u) {
                     if (empty($u['username'])) continue;
@@ -1341,10 +1771,15 @@ if ($action === 'push' && $_SERVER['REQUEST_METHOD'] === 'POST') {
                         } elseif ($rawPass !== '') {
                             $passHash = $rawPass;
                         } else {
-                            if ($defaultPassHash === null) {
-                                $defaultPassHash = password_hash('password123', PASSWORD_BCRYPT);
+                            if (!isset($defaultPassHashesByCampus[$cid])) {
+                                $defaultPlain = isset($campusNameMap[$cid])
+                                    ? getSchoolDefaultPassword($campusNameMap[$cid])
+                                    : ($cid !== '' && strtolower($cid) !== 'all'
+                                        ? resolvePhpSchoolDefaultPassword($db, $cid)
+                                        : getSchoolDefaultPassword($fallbackSchoolName));
+                                $defaultPassHashesByCampus[$cid] = password_hash($defaultPlain, PASSWORD_BCRYPT);
                             }
-                            $passHash = $defaultPassHash;
+                            $passHash = $defaultPassHashesByCampus[$cid];
                         }
                         try {
                             $uInsertStmt->execute([
@@ -2427,10 +2862,27 @@ if ($action === 'admission_options' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     $snapStmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
     $snapRow = $snapStmt ? $snapStmt->fetch(PDO::FETCH_ASSOC) : null;
     $snapData = ($snapRow && !empty($snapRow['state_json'])) ? (json_decode($snapRow['state_json'], true) ?: []) : [];
+    $schoolQuery = trim((string)($_GET['school'] ?? ''));
+    $campusQuery = trim((string)($_GET['campus_id'] ?? ''));
+    $portalGate = enforcePortalDomainAccessPhp($snapData, $schoolQuery, $campusQuery);
+    if (empty($portalGate['ok'])) {
+        http_response_code((int)($portalGate['status'] ?? 403));
+        echo json_encode($portalGate['body']);
+        exit;
+    }
+    $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+    $scopedCid = $matchedCampus ? (string)($matchedCampus['campus_id'] ?? '') : '';
+    $allClasses = is_array($snapData['classes'] ?? null) ? $snapData['classes'] : [];
+    $allCampuses = is_array($snapData['campuses'] ?? null) ? $snapData['campuses'] : [];
+    if ($scopedCid !== '') {
+        $allClasses = array_values(array_filter($allClasses, fn($c) => empty($c['campus_id']) || (string)$c['campus_id'] === $scopedCid));
+        $allCampuses = $matchedCampus ? [$matchedCampus] : [];
+    }
     echo json_encode([
         'success' => true,
-        'classes' => array_map(fn($c) => ['class_id' => $c['class_id'] ?? 0, 'class_name' => $c['class_name'] ?? '', 'section' => $c['section'] ?? 'A', 'campus_id' => $c['campus_id'] ?? null], $snapData['classes'] ?? []),
-        'campuses' => array_map(fn($cp) => ['campus_id' => $cp['campus_id'] ?? '', 'name' => $cp['name'] ?? ''], $snapData['campuses'] ?? []),
+        'resolved_campus_id' => $scopedCid !== '' ? $scopedCid : null,
+        'classes' => array_map(fn($c) => ['class_id' => $c['class_id'] ?? 0, 'class_name' => $c['class_name'] ?? '', 'section' => $c['section'] ?? 'A', 'campus_id' => $c['campus_id'] ?? null], $allClasses),
+        'campuses' => array_map(fn($cp) => ['campus_id' => $cp['campus_id'] ?? '', 'name' => $cp['name'] ?? '', 'portal_slug' => getCampusPortalSlugPhp($cp)], $allCampuses),
     ]);
     exit;
 }
@@ -2697,6 +3149,16 @@ if ($action === 'admission_inquiry' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $snapStmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
     $snapRow = $snapStmt ? $snapStmt->fetch(PDO::FETCH_ASSOC) : null;
     $snapData = ($snapRow && !empty($snapRow['state_json'])) ? (json_decode($snapRow['state_json'], true) ?: []) : [];
+    $schoolQuery = trim((string)($input['school_slug'] ?? ($input['school'] ?? '')));
+    $campusQuery = trim((string)($input['campus_id'] ?? ''));
+    $portalGate = enforcePortalDomainAccessPhp($snapData, $schoolQuery, $campusQuery);
+    if (empty($portalGate['ok'])) {
+        http_response_code((int)($portalGate['status'] ?? 403));
+        echo json_encode($portalGate['body']);
+        exit;
+    }
+    $matchedCampus = $portalGate['target']['matched_campus'] ?? null;
+    $resolvedCid = $matchedCampus ? (string)($matchedCampus['campus_id'] ?? '') : ($campusQuery !== '' ? $campusQuery : null);
     $appNo = 'APP-' . date('Y') . '-' . strtoupper(bin2hex(random_bytes(2)));
     $clsId = (int)($input['applying_class_id'] ?? 0);
     $clsName = substr((string)($input['applying_class_name'] ?? ''), 0, 80);
@@ -2718,7 +3180,7 @@ if ($action === 'admission_inquiry' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         'dob' => substr((string)($input['dob'] ?? '2014-01-01'), 0, 20),
         'applying_class_id' => $clsId,
         'applying_class_name' => $clsName,
-        'campus_id' => !empty($input['campus_id']) ? (string)$input['campus_id'] : null,
+        'campus_id' => $resolvedCid,
         'guardian_name' => $guardianName,
         'guardian_phone' => $guardianPhone,
         'guardian_email' => substr(trim((string)($input['guardian_email'] ?? '')), 0, 120),

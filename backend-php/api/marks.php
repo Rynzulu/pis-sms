@@ -28,24 +28,12 @@ function normalizeMarkTermKey(string $term): string {
     return strtoupper(trim((string)preg_replace('/\s+/', ' ', $term)));
 }
 
-function getResultLockSnapshot(PDO $db): ?array {
-    try {
-        $stmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
-        $row = $stmt ? $stmt->fetch(PDO::FETCH_ASSOC) : null;
-        if ($row && !empty($row['state_json'])) {
-            $data = json_decode($row['state_json'], true);
-            if (is_array($data) && isset($data['result_lock']) && is_array($data['result_lock'])) {
-                return $data['result_lock'];
-            }
-        }
-    } catch (Exception $e) {
-        // Ignore if snapshot table is absent; fail closed for learners until released
-    }
-    return null;
+function getResultLockSnapshot(PDO $db, ?string $campusId = null): ?array {
+    return getScopedResultLockPhp($db, $campusId);
 }
 
-function isResultsLockedForLearners(PDO $db, ?string $term = null): bool {
-    $rl = getResultLockSnapshot($db);
+function isResultsLockedForLearners(PDO $db, ?string $term = null, ?string $campusId = null): bool {
+    $rl = getResultLockSnapshot($db, $campusId);
     if (!$rl) {
         return true;
     }
@@ -66,13 +54,52 @@ function isResultsLockedForLearners(PDO $db, ?string $term = null): bool {
 }
 
 if ($method === 'GET') {
+    $role = $authUser['role'] ?? '';
+    $staffRoles = ['superadmin', 'admin', 'headteacher', 'deputy_headteacher', 'senior_teacher', 'teacher'];
     $student_id = $_GET['student_id'] ?? null;
     $class_id = $_GET['class_id'] ?? null;
     $term = $_GET['term'] ?? null;
     $subject = $_GET['subject'] ?? null;
-    $isLearnerRole = in_array($authUser['role'] ?? '', ['student', 'parent'], true);
+    $isLearnerRole = in_array($role, ['student', 'parent'], true);
+    $learnerCampusId = null;
 
-    if ($isLearnerRole && $term && isResultsLockedForLearners($db, (string)$term)) {
+    if (!$isLearnerRole && !in_array($role, $staffRoles, true)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden.']);
+        exit;
+    }
+
+    // Students and parents may only inspect their own / their children's marks
+    if ($role === 'student') {
+        $sLookup = $db->prepare("SELECT student_id, campus_id FROM students WHERE user_id = :uid LIMIT 1");
+        $sLookup->execute([':uid' => (int)$authUser['id']]);
+        $sRow = $sLookup->fetch();
+        $student_id = $sRow ? $sRow['student_id'] : -1;
+        $learnerCampusId = $sRow ? ($sRow['campus_id'] ?? ($authUser['campus_id'] ?? null)) : ($authUser['campus_id'] ?? null);
+        $class_id = null;
+    } elseif ($role === 'parent') {
+        $pLookup = $db->prepare("SELECT student_id, campus_id FROM students WHERE parent_id = :pid");
+        $pLookup->execute([':pid' => (int)$authUser['id']]);
+        $children = $pLookup->fetchAll();
+        $childIds = array_map(fn($r) => (int)$r['student_id'], $children);
+        if ($student_id && !in_array((int)$student_id, $childIds, true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Student is not linked to your parent account.']);
+            exit;
+        }
+        if (!$student_id) {
+            $student_id = $childIds[0] ?? -1;
+        }
+        foreach ($children as $ch) {
+            if ((int)$ch['student_id'] === (int)$student_id) {
+                $learnerCampusId = $ch['campus_id'] ?? ($authUser['campus_id'] ?? null);
+                break;
+            }
+        }
+        $class_id = null;
+    }
+
+    if ($isLearnerRole && $term && isResultsLockedForLearners($db, (string)$term, $learnerCampusId)) {
         echo json_encode([
             'success' => true,
             'locked' => true,
@@ -87,30 +114,23 @@ if ($method === 'GET') {
         exit;
     }
 
-    // Students and parents may only inspect their own / their children's marks
-    if ($authUser['role'] === 'student') {
-        $sLookup = $db->prepare("SELECT student_id FROM students WHERE user_id = :uid LIMIT 1");
-        $sLookup->execute([':uid' => (int)$authUser['id']]);
-        $sRow = $sLookup->fetch();
-        $student_id = $sRow ? $sRow['student_id'] : -1;
-        $class_id = null;
-    } elseif ($authUser['role'] === 'parent') {
-        $pLookup = $db->prepare("SELECT student_id FROM students WHERE parent_id = :pid");
-        $pLookup->execute([':pid' => (int)$authUser['id']]);
-        $childIds = array_map(fn($r) => (int)$r['student_id'], $pLookup->fetchAll());
-        if ($student_id && !in_array((int)$student_id, $childIds, true)) {
-            http_response_code(403);
-            echo json_encode(['success' => false, 'message' => 'Forbidden: Student is not linked to your parent account.']);
-            exit;
-        }
-        if (!$student_id) {
-            $student_id = $childIds[0] ?? -1;
-        }
-        $class_id = null;
-    }
+    $scope = !$isLearnerRole
+        ? resolvePhpCampusScope($db, $authUser, $_GET['campus_id'] ?? null)
+        : null;
 
     if ($student_id !== null) {
-        $sql = "SELECT m.*, s.first_name, s.last_name, c.class_name, c.section 
+        if ($scope !== null && (int)$student_id > 0) {
+            $stuChk = $db->prepare("SELECT campus_id FROM students WHERE student_id = :sid LIMIT 1");
+            $stuChk->execute([':sid' => (int)$student_id]);
+            $stuRow = $stuChk->fetch();
+            if ($stuRow && !isRecordInPhpCampusScope($stuRow['campus_id'] ?? null, $scope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Student belongs to another school.']);
+                exit;
+            }
+        }
+
+        $sql = "SELECT m.*, s.first_name, s.last_name, s.campus_id AS student_campus_id, c.class_name, c.section 
                 FROM marks m
                 JOIN students s ON m.student_id = s.student_id
                 LEFT JOIN classes c ON s.class_id = c.class_id
@@ -128,7 +148,7 @@ if ($method === 'GET') {
         if ($isLearnerRole) {
             $rows = array_values(array_filter(
                 $rows,
-                fn($r) => !isResultsLockedForLearners($db, isset($r['term']) ? (string)$r['term'] : null)
+                fn($r) => !isResultsLockedForLearners($db, isset($r['term']) ? (string)$r['term'] : null, $r['student_campus_id'] ?? $learnerCampusId)
             ));
         }
 
@@ -150,6 +170,17 @@ if ($method === 'GET') {
     }
 
     if ($class_id && $subject) {
+        if ($scope !== null) {
+            $cChk = $db->prepare("SELECT campus_id FROM classes WHERE class_id = :cid LIMIT 1");
+            $cChk->execute([':cid' => (int)$class_id]);
+            $cRow = $cChk->fetch();
+            if ($cRow && !isRecordInPhpCampusScope($cRow['campus_id'] ?? null, $scope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Class belongs to another school.']);
+                exit;
+            }
+        }
+
         $stmt = $db->prepare("SELECT s.student_id, s.first_name, s.last_name, s.admission_no,
                                      m.mark_id, m.score, m.grade, m.teacher_comment, m.term
                               FROM students s
@@ -161,28 +192,59 @@ if ($method === 'GET') {
         exit;
     }
 
-    $stmt = $db->query("SELECT m.*, s.first_name, s.last_name FROM marks m JOIN students s ON m.student_id = s.student_id ORDER BY m.mark_id DESC LIMIT 100");
+    $params = [];
+    $campusSql = $scope !== null ? buildPhpCampusFilterSql('s', $scope, $params) : '';
+    $stmt = $db->prepare("SELECT m.*, s.first_name, s.last_name
+                          FROM marks m
+                          JOIN students s ON m.student_id = s.student_id
+                          WHERE 1=1{$campusSql}
+                          ORDER BY m.mark_id DESC LIMIT 100");
+    $stmt->execute($params);
     echo json_encode(['success' => true, 'data' => $stmt->fetchAll()]);
     exit;
 }
 
 if ($method === 'POST') {
-    requireRoles(['superadmin', 'admin', 'headteacher', 'deputy_headteacher', 'senior_teacher', 'teacher']);
+    $postUser = requireRoles(['superadmin', 'admin', 'headteacher', 'deputy_headteacher', 'senior_teacher', 'teacher']);
 
-    $input = json_decode(file_get_contents('php://input'), true);
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $postScope = resolvePhpCampusScope($db, $postUser, $input['campus_id'] ?? ($_GET['campus_id'] ?? null));
     $records = $input['records'] ?? [];
     $term = $input['term'] ?? 'TERM 2 2026';
     $subject = trim($input['subject'] ?? '');
 
-    if (empty($records) || empty($subject)) {
+    if (empty($records) || empty($subject) || !is_array($records)) {
         http_response_code(400);
         echo json_encode(['success' => false, 'message' => 'Records and subject are required.']);
         exit;
     }
 
-    if ($authUser['role'] === 'teacher') {
+    $studentIds = array_values(array_unique(array_filter(array_map(fn($r) => (int)($r['student_id'] ?? 0), $records), fn($id) => $id > 0)));
+    $studentCampuses = [];
+    if (!empty($studentIds)) {
+        $placeholders = implode(',', array_fill(0, count($studentIds), '?'));
+        $sChk = $db->prepare("SELECT student_id, campus_id FROM students WHERE student_id IN ({$placeholders})");
+        $sChk->execute($studentIds);
+        foreach ($sChk->fetchAll() as $sr) {
+            $studentCampuses[(int)$sr['student_id']] = (string)($sr['campus_id'] ?? '');
+        }
+        foreach ($studentIds as $sid) {
+            if (!array_key_exists($sid, $studentCampuses)) {
+                http_response_code(404);
+                echo json_encode(['success' => false, 'message' => "Student #{$sid} not found."]);
+                exit;
+            }
+            if (!isRecordInPhpCampusScope($studentCampuses[$sid], $postScope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Cannot enter marks for students from another school.']);
+                exit;
+            }
+        }
+    }
+
+    if ($postUser['role'] === 'teacher') {
         $tCheck = $db->prepare("SELECT t.teacher_id FROM teachers t WHERE t.user_id = :uid LIMIT 1");
-        $tCheck->execute([':uid' => (int)$authUser['id']]);
+        $tCheck->execute([':uid' => (int)$postUser['id']]);
         $tRow = $tCheck->fetch();
         if ($tRow) {
             $asCheck = $db->prepare("SELECT COUNT(*) as cnt FROM subject_assignments WHERE teacher_id = :tid AND UPPER(subject_name) = UPPER(:sub)");
@@ -199,18 +261,23 @@ if ($method === 'POST') {
         }
     }
 
-    $stmt = $db->prepare("INSERT INTO marks (student_id, subject, score, term, grade, teacher_comment)
-                          VALUES (:sid, :sub, :score, :term, :gr, :com)
-                          ON DUPLICATE KEY UPDATE score = :score_upd, grade = :gr_upd, teacher_comment = :com_upd");
+    $defaultWriteCampus = getWriteCampusIdPhp($postScope, $input['campus_id'] ?? null);
+    $stmt = $db->prepare("INSERT INTO marks (campus_id, student_id, subject, score, term, grade, teacher_comment)
+                          VALUES (:scid, :sid, :sub, :score, :term, :gr, :com)
+                          ON DUPLICATE KEY UPDATE score = :score_upd, grade = :gr_upd, teacher_comment = :com_upd, campus_id = :scid_upd");
 
     $db->beginTransaction();
     try {
         foreach ($records as $r) {
+            $sid = (int)($r['student_id'] ?? 0);
+            if ($sid <= 0) continue;
+            $rowCid = ($studentCampuses[$sid] ?? '') !== '' ? $studentCampuses[$sid] : $defaultWriteCampus;
             $score = max(0, min(100, (float)$r['score']));
             $grade = calculateGrade($score);
             $comment = $r['teacher_comment'] ?? null;
             $stmt->execute([
-                ':sid'       => (int)$r['student_id'],
+                ':scid'      => $rowCid,
+                ':sid'       => $sid,
                 ':sub'       => $subject,
                 ':score'     => $score,
                 ':term'      => $term,
@@ -219,14 +286,18 @@ if ($method === 'POST') {
                 ':score_upd' => $score,
                 ':gr_upd'    => $grade,
                 ':com_upd'   => $comment,
+                ':scid_upd'  => $rowCid,
             ]);
         }
         $db->commit();
         echo json_encode(['success' => true, 'message' => 'Grades saved successfully.']);
     } catch (Exception $e) {
-        $db->rollBack();
+        if ($db->inTransaction()) {
+            $db->rollBack();
+        }
         http_response_code(500);
         echo json_encode(['success' => false, 'message' => 'Failed to save marks.']);
     }
     exit;
 }
+

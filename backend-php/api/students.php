@@ -38,6 +38,8 @@ if ($method === 'GET') {
         $sql .= " AND s.parent_id = :auth_pid";
         $params[':auth_pid'] = (int)$authUser['id'];
     } elseif (in_array($role, $staffRoles, true)) {
+        $scope = resolvePhpCampusScope($db, $authUser, $_GET['campus_id'] ?? null);
+        $sql .= buildPhpCampusFilterSql('s', $scope, $params);
         if ($class_id) {
             $sql .= " AND s.class_id = :class_id";
             $params[':class_id'] = (int)$class_id;
@@ -77,12 +79,16 @@ if ($method === 'GET') {
 
 // POST: Add new student + create user account (staff only)
 if ($method === 'POST') {
-    requireRoles($staffRoles);
-    $input = json_decode(file_get_contents('php://input'), true);
-    
+    $postUser = requireRoles($staffRoles);
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $postScope = resolvePhpCampusScope($db, $postUser, $input['campus_id'] ?? ($_GET['campus_id'] ?? null));
+    $writeCampus = getWriteCampusIdPhp($postScope, $input['campus_id'] ?? null);
+    $writeCheckScope = ['effective_campus_id' => $writeCampus, 'allow_unassigned' => $postScope['allow_unassigned']];
+
     $username = trim($input['username'] ?? '');
     $email = trim($input['email'] ?? '');
-    $password = $input['password'] ?? 'password123';
+    $rawPassword = trim((string)($input['password'] ?? ''));
+    $password = $rawPassword !== '' ? $rawPassword : resolvePhpSchoolDefaultPassword($db, $writeCampus);
     $first_name = trim($input['first_name'] ?? '');
     $last_name = trim($input['last_name'] ?? '');
     $gender = in_array($input['gender'] ?? '', ['Male', 'Female', 'Other'], true) ? $input['gender'] : 'Male';
@@ -97,32 +103,55 @@ if ($method === 'POST') {
         exit;
     }
 
+    if ($class_id !== null) {
+        $cStmt = $db->prepare("SELECT campus_id FROM classes WHERE class_id = :cid LIMIT 1");
+        $cStmt->execute([':cid' => $class_id]);
+        $cRow = $cStmt->fetch();
+        if (!$cRow || !isRecordInPhpCampusScope($cRow['campus_id'] ?? null, $writeCheckScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Selected class does not belong to the active school.']);
+            exit;
+        }
+    }
+
+    if ($parent_id !== null) {
+        $pStmt = $db->prepare("SELECT campus_id FROM users WHERE id = :pid LIMIT 1");
+        $pStmt->execute([':pid' => $parent_id]);
+        $pRow = $pStmt->fetch();
+        if (!$pRow || !isRecordInPhpCampusScope($pRow['campus_id'] ?? null, $writeCheckScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Selected parent account does not belong to the active school.']);
+            exit;
+        }
+    }
+
     try {
         $db->beginTransaction();
 
         // 1. Create User
         $pHash = password_hash($password, PASSWORD_BCRYPT);
-        $uStmt = $db->prepare("INSERT INTO users (username, password_hash, role, email) VALUES (:u, :p, 'student', :e)");
-        $uStmt->execute([':u' => $username, ':p' => $pHash, ':e' => $email]);
+        $uStmt = $db->prepare("INSERT INTO users (username, password_hash, role, email, campus_id) VALUES (:u, :p, 'student', :e, :cid)");
+        $uStmt->execute([':u' => $username, ':p' => $pHash, ':e' => $email, ':cid' => $writeCampus]);
         $user_id = $db->lastInsertId();
 
         // 2. Create Student Record
-        $sStmt = $db->prepare("INSERT INTO students (user_id, first_name, last_name, gender, dob, class_id, parent_id, admission_no) 
-                               VALUES (:uid, :fn, :ln, :g, :dob, :cid, :pid, :adm)");
+        $sStmt = $db->prepare("INSERT INTO students (user_id, campus_id, first_name, last_name, gender, dob, class_id, parent_id, admission_no) 
+                               VALUES (:uid, :scid, :fn, :ln, :g, :dob, :cid, :pid, :adm)");
         $sStmt->execute([
-            ':uid' => $user_id,
-            ':fn'  => $first_name,
-            ':ln'  => $last_name,
-            ':g'   => $gender,
-            ':dob' => $dob,
-            ':cid' => $class_id,
-            ':pid' => $parent_id,
-            ':adm' => $admission_no
+            ':uid'  => $user_id,
+            ':scid' => $writeCampus,
+            ':fn'   => $first_name,
+            ':ln'   => $last_name,
+            ':g'    => $gender,
+            ':dob'  => $dob,
+            ':cid'  => $class_id,
+            ':pid'  => $parent_id,
+            ':adm'  => $admission_no
         ]);
         $student_id = $db->lastInsertId();
 
         $db->commit();
-        echo json_encode(['success' => true, 'message' => 'Student enrolled successfully.', 'student_id' => $student_id]);
+        echo json_encode(['success' => true, 'message' => 'Student enrolled successfully.', 'student_id' => $student_id, 'campus_id' => $writeCampus]);
     } catch (Exception $e) {
         if ($db->inTransaction()) {
             $db->rollBack();
@@ -135,11 +164,26 @@ if ($method === 'POST') {
 
 // DELETE: Remove student (admin leadership only)
 if ($method === 'DELETE') {
-    requireRoles($adminRoles);
+    $delUser = requireRoles($adminRoles);
+    $delScope = resolvePhpCampusScope($db, $delUser, $_GET['campus_id'] ?? null);
     $student_id = $_GET['id'] ?? null;
     if (!$student_id) {
         http_response_code(400);
         echo json_encode(['success' => false, 'message' => 'Student ID required']);
+        exit;
+    }
+
+    $lookup = $db->prepare("SELECT student_id, campus_id FROM students WHERE student_id = :id LIMIT 1");
+    $lookup->execute([':id' => (int)$student_id]);
+    $existing = $lookup->fetch();
+    if (!$existing) {
+        http_response_code(404);
+        echo json_encode(['success' => false, 'message' => 'Student not found.']);
+        exit;
+    }
+    if (!isRecordInPhpCampusScope($existing['campus_id'] ?? null, $delScope)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Student belongs to another school.']);
         exit;
     }
 
@@ -148,3 +192,4 @@ if ($method === 'DELETE') {
     echo json_encode(['success' => true, 'message' => 'Student removed.']);
     exit;
 }
+

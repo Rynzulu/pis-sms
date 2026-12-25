@@ -138,12 +138,23 @@ function getPhpAuthSecret(): string {
 }
 
 function createPhpAuthToken(array $user): string {
+    $privs = [];
+    if (!empty($user['privileges']) && is_string($user['privileges'])) {
+        $dec = json_decode($user['privileges'], true);
+        if (is_array($dec)) $privs = $dec;
+    } elseif (is_array($user['privileges'] ?? null)) {
+        $privs = $user['privileges'];
+    }
+    $canManageAll = (strtolower((string)($user['role'] ?? '')) === 'superadmin')
+        || !empty($user['can_manage_all_schools'])
+        || !empty($privs['can_manage_all_schools']);
     $payloadArr = [
         'uid' => (int)($user['id'] ?? 0),
         'username' => (string)($user['username'] ?? ''),
         'role' => (string)($user['role'] ?? 'student'),
         'email' => (string)($user['email'] ?? ''),
         'campus_id' => $user['campus_id'] ?? 'all',
+        'can_manage_all_schools' => $canManageAll,
         'exp' => time() + (14 * 24 * 60 * 60),
     ];
     $payloadB64 = rtrim(strtr(base64_encode(json_encode($payloadArr)), '+/', '-_'), '=');
@@ -174,6 +185,7 @@ function verifyPhpAuthToken(string $token): ?array {
         'role' => (string)($decoded['role'] ?? 'student'),
         'email' => (string)($decoded['email'] ?? ''),
         'campus_id' => $decoded['campus_id'] ?? 'all',
+        'can_manage_all_schools' => !empty($decoded['can_manage_all_schools']),
     ];
 }
 
@@ -339,3 +351,483 @@ function requireRoles(array $allowedRoles): array {
     }
     return $user;
 }
+
+function getSchoolInitialsFromName(?string $schoolName = null): string {
+    $rawName = trim((string)($schoolName ?: 'RYN ACADEMY'));
+    if ($rawName === '') {
+        $rawName = 'RYN ACADEMY';
+    }
+    $stopWords = ['OF', 'THE', 'AND', 'FOR', 'IN', 'AT'];
+    $cleaned = (string)preg_replace('/[^a-zA-Z0-9\s]/', ' ', $rawName);
+    $parts = preg_split('/\s+/', trim($cleaned)) ?: [];
+    $words = [];
+    foreach ($parts as $w) {
+        if ($w !== '' && !in_array(strtoupper($w), $stopWords, true)) {
+            $words[] = $w;
+        }
+    }
+    if (count($words) >= 2) {
+        $initials = '';
+        foreach ($words as $w) {
+            $initials .= strtoupper($w[0]);
+        }
+        return substr($initials, 0, 6);
+    }
+    if (count($words) === 1) {
+        $single = strtoupper((string)preg_replace('/[^a-zA-Z0-9]/', '', $words[0]));
+        return $single !== '' ? substr($single, 0, 4) : 'SCH';
+    }
+    return 'SCH';
+}
+
+function getSchoolDefaultPassword(?string $schoolName = null): string {
+    return getSchoolInitialsFromName($schoolName) . '123';
+}
+
+function resolvePhpSchoolDefaultPassword(PDO $db, ?string $campusId = null): string {
+    $cid = trim((string)($campusId ?? ''));
+    $schoolName = '';
+    try {
+        if ($cid !== '' && strtolower($cid) !== 'all') {
+            $stmt = $db->prepare('SELECT name FROM campuses WHERE campus_id = :cid LIMIT 1');
+            $stmt->execute([':cid' => $cid]);
+            $row = $stmt->fetch();
+            if ($row && !empty($row['name'])) {
+                $schoolName = (string)$row['name'];
+            }
+        }
+        if ($schoolName === '') {
+            $stmt = $db->query('SELECT name FROM campuses ORDER BY campus_id ASC LIMIT 1');
+            $row = $stmt ? $stmt->fetch() : false;
+            if ($row && !empty($row['name'])) {
+                $schoolName = (string)$row['name'];
+            }
+        }
+    } catch (Exception $e) {
+        // Fallback to primary school name when campuses table is unavailable
+    }
+    if ($schoolName === '') {
+        $schoolName = 'RYN ACADEMY';
+    }
+    return getSchoolDefaultPassword($schoolName);
+}
+
+function normalizePortalSlugPhp(?string $raw): string {
+    $cleaned = strtolower(trim((string)($raw ?? '')));
+    $cleaned = (string)preg_replace('/[^a-z0-9]+/', '-', $cleaned);
+    $cleaned = trim($cleaned, '-');
+    return substr($cleaned, 0, 48);
+}
+
+function getCampusPortalSlugPhp(array $campus): string {
+    foreach (['portal_slug', 'code', 'campus_id', 'name'] as $k) {
+        $slug = normalizePortalSlugPhp(isset($campus[$k]) ? (string)$campus[$k] : '');
+        if ($slug !== '') {
+            return $slug;
+        }
+    }
+    return 'school';
+}
+
+function normalizeDomainHostPhp(?string $raw): string {
+    $val = trim((string)($raw ?? ''));
+    if ($val === '') return '';
+    if (strpos($val, ',') !== false) {
+        $parts = explode(',', $val);
+        $val = trim((string)$parts[0]);
+    }
+    $val = (string)preg_replace('/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//', '', $val);
+    $val = explode('/', $val, 2)[0];
+    $val = explode('?', $val, 2)[0];
+    $val = explode('#', $val, 2)[0];
+    $val = strtolower(trim($val));
+    if ($val === '') return '';
+
+    if (substr($val, 0, 1) === '[') {
+        $endBracket = strpos($val, ']');
+        if ($endBracket === false) return '';
+        $ipv6 = substr($val, 0, $endBracket + 1);
+        return preg_match('/^\[[a-f0-9:.]+\]$/i', $ipv6) ? $ipv6 : '';
+    }
+
+    $colonPos = strpos($val, ':');
+    if ($colonPos !== false) {
+        $val = substr($val, 0, $colonPos);
+    }
+    $val = rtrim($val, '.');
+    if ($val === '' || strlen($val) > 253) return '';
+    if (!preg_match('/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/', $val)) return '';
+    return $val;
+}
+
+function parseDomainListPhp(?string $raw): array {
+    $parts = preg_split('/[\s,;]+/', (string)($raw ?? '')) ?: [];
+    $out = [];
+    foreach ($parts as $p) {
+        $h = normalizeDomainHostPhp($p);
+        if ($h !== '' && !in_array($h, $out, true)) {
+            $out[] = $h;
+        }
+    }
+    return $out;
+}
+
+function getRequestHostPhp(): string {
+    $fwd = (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? '');
+    if ($fwd !== '') {
+        $parts = explode(',', $fwd);
+        return trim((string)$parts[0]);
+    }
+    $host = (string)($_SERVER['HTTP_HOST'] ?? ($_SERVER['SERVER_NAME'] ?? ''));
+    return trim($host);
+}
+
+function getEffectiveMainDomainsPhp(array $state): array {
+    $envMain = getenv('MAIN_PORTAL_DOMAIN');
+    $siMain = (is_array($state['system_info'] ?? null)) ? (string)($state['system_info']['main_domain'] ?? '') : '';
+    $combined = array_merge(parseDomainListPhp($envMain ?: ''), parseDomainListPhp($siMain));
+    return array_values(array_unique($combined));
+}
+
+function isMainPortalAccessAllowedPhp(string $requestHost, array $state): array {
+    $configured = getEffectiveMainDomainsPhp($state);
+    $normalizedHost = normalizeDomainHostPhp($requestHost);
+    if (empty($configured)) {
+        return [
+            'allowed' => true,
+            'configured_domains' => [],
+            'request_host_normalized' => $normalizedHost,
+        ];
+    }
+    $allowed = ($normalizedHost !== '' && in_array($normalizedHost, $configured, true));
+    return [
+        'allowed' => $allowed,
+        'configured_domains' => $configured,
+        'request_host_normalized' => $normalizedHost,
+    ];
+}
+
+function resolvePortalTargetFromStatePhp(array $state, string $schoolQuery = '', string $campusIdQuery = '', string $requestHost = ''): array {
+    $campuses = is_array($state['campuses'] ?? null) ? $state['campuses'] : [];
+    $rawSchool = trim($schoolQuery);
+    $rawCampus = trim($campusIdQuery);
+    $hasCampusQuery = ($rawCampus !== '' && strtoupper($rawCampus) !== 'ALL');
+
+    if ($rawSchool !== '') {
+        $targetSlug = normalizePortalSlugPhp($rawSchool);
+        $lowerRaw = strtolower($rawSchool);
+        $matched = null;
+        foreach ($campuses as $c) {
+            if (!is_array($c)) continue;
+            $cSlug = normalizePortalSlugPhp(isset($c['portal_slug']) ? (string)$c['portal_slug'] : '');
+            $cCodeSlug = normalizePortalSlugPhp(isset($c['code']) ? (string)$c['code'] : '');
+            $cId = strtolower(trim((string)($c['campus_id'] ?? '')));
+            $cIdSlug = normalizePortalSlugPhp(isset($c['campus_id']) ? (string)$c['campus_id'] : '');
+            if (($targetSlug !== '' && ($cSlug === $targetSlug || $cCodeSlug === $targetSlug || $cIdSlug === $targetSlug)) || $cId === $lowerRaw) {
+                $matched = $c;
+                break;
+            }
+        }
+        return [
+            'matched_campus' => $matched,
+            'explicit_school_requested' => true,
+            'matched_by_custom_domain' => false,
+            'matched_by_direct_query' => ($matched !== null),
+        ];
+    }
+
+    if ($hasCampusQuery) {
+        $matched = null;
+        foreach ($campuses as $c) {
+            if (is_array($c) && trim((string)($c['campus_id'] ?? '')) === $rawCampus) {
+                $matched = $c;
+                break;
+            }
+        }
+        return [
+            'matched_campus' => $matched,
+            'explicit_school_requested' => true,
+            'matched_by_custom_domain' => false,
+            'matched_by_direct_query' => ($matched !== null),
+        ];
+    }
+
+    $normalizedHost = normalizeDomainHostPhp($requestHost);
+    if ($normalizedHost !== '') {
+        foreach ($campuses as $c) {
+            if (!is_array($c)) continue;
+            $domains = parseDomainListPhp(isset($c['custom_domain']) ? (string)$c['custom_domain'] : '');
+            if (!empty($domains) && in_array($normalizedHost, $domains, true)) {
+                return [
+                    'matched_campus' => $c,
+                    'explicit_school_requested' => false,
+                    'matched_by_custom_domain' => true,
+                    'matched_by_direct_query' => false,
+                ];
+            }
+        }
+    }
+
+    return [
+        'matched_campus' => null,
+        'explicit_school_requested' => false,
+        'matched_by_custom_domain' => false,
+        'matched_by_direct_query' => false,
+    ];
+}
+
+function enforcePortalDomainAccessPhp(array $state, string $schoolQuery = '', string $campusIdQuery = ''): array {
+    $requestHost = getRequestHostPhp();
+    $target = resolvePortalTargetFromStatePhp($state, $schoolQuery, $campusIdQuery, $requestHost);
+    $mainAccess = isMainPortalAccessAllowedPhp($requestHost, $state);
+    $matched = $target['matched_campus'];
+
+    if (!empty($target['explicit_school_requested']) && !$matched) {
+        return [
+            'ok' => false,
+            'status' => 404,
+            'body' => [
+                'success' => false,
+                'school_not_found' => true,
+                'main_portal_restricted' => !$mainAccess['allowed'],
+                'system_info' => null,
+                'tenants' => [],
+                'message' => 'No active school portal matches this direct link.',
+            ],
+        ];
+    }
+
+    if ($matched && in_array((string)($matched['status'] ?? ''), ['inactive', 'suspended'], true)) {
+        return [
+            'ok' => false,
+            'status' => 403,
+            'body' => [
+                'success' => false,
+                'school_not_found' => true,
+                'main_portal_restricted' => !$mainAccess['allowed'],
+                'system_info' => null,
+                'tenants' => [],
+                'message' => 'This school portal is currently inactive.',
+            ],
+        ];
+    }
+
+    if (!$matched && !$mainAccess['allowed']) {
+        return [
+            'ok' => false,
+            'status' => 403,
+            'body' => [
+                'success' => false,
+                'main_portal_restricted' => true,
+                'system_info' => null,
+                'tenants' => [],
+                'message' => 'The main login portal only responds on the authorized main domain. Please open your school direct link.',
+            ],
+        ];
+    }
+
+    return [
+        'ok' => true,
+        'target' => $target,
+        'main_access' => $mainAccess,
+        'request_host' => $requestHost,
+    ];
+}
+
+function loadPhpPortalSnapshotState(PDO $db): array {
+    try {
+        $snapStmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
+        $snapRow = $snapStmt ? $snapStmt->fetch(PDO::FETCH_ASSOC) : null;
+        if ($snapRow && !empty($snapRow['state_json'])) {
+            $decoded = json_decode($snapRow['state_json'], true);
+            if (is_array($decoded)) {
+                return $decoded;
+            }
+        }
+    } catch (Throwable $e) {
+        // Snapshot table optional
+    }
+    $fallbackCampuses = [];
+    try {
+        $cStmt = $db->query("SELECT * FROM campuses ORDER BY name ASC");
+        if ($cStmt) {
+            $fallbackCampuses = $cStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        }
+    } catch (Throwable $e) {
+        // Campuses table optional
+    }
+    return ['campuses' => $fallbackCampuses, 'system_info' => null];
+}
+
+function extractUserPrivilegesPhp($rawPrivs): array {
+    if (is_array($rawPrivs)) {
+        return $rawPrivs;
+    }
+    if (is_string($rawPrivs) && trim($rawPrivs) !== '') {
+        $decoded = json_decode($rawPrivs, true);
+        if (is_array($decoded)) {
+            return $decoded;
+        }
+    }
+    return [];
+}
+
+function hasCrossCampusAuthorityPhp(PDO $db, array $authUser, ?array $state = null): bool {
+    if (strtolower((string)($authUser['role'] ?? '')) === 'superadmin') {
+        return true;
+    }
+    if (!empty($authUser['can_manage_all_schools'])) {
+        return true;
+    }
+    $privs = extractUserPrivilegesPhp($authUser['privileges'] ?? null);
+    if (!empty($privs['can_manage_all_schools'])) {
+        return true;
+    }
+    $uid = (int)($authUser['id'] ?? 0);
+    if ($uid > 0) {
+        try {
+            $stmt = $db->prepare('SELECT role, privileges FROM users WHERE id = :id LIMIT 1');
+            $stmt->execute([':id' => $uid]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row) {
+                if (strtolower((string)($row['role'] ?? '')) === 'superadmin') {
+                    return true;
+                }
+                $dbPrivs = extractUserPrivilegesPhp($row['privileges'] ?? null);
+                if (!empty($dbPrivs['can_manage_all_schools'])) {
+                    return true;
+                }
+            }
+        } catch (Throwable $e) {
+            // Ignore if DB columns unavailable
+        }
+        $snapState = $state ?? loadPhpPortalSnapshotState($db);
+        if (!empty($snapState['users']) && is_array($snapState['users'])) {
+            foreach ($snapState['users'] as $su) {
+                if (!is_array($su) || (int)($su['id'] ?? 0) !== $uid) continue;
+                if (strtolower((string)($su['role'] ?? '')) === 'superadmin') {
+                    return true;
+                }
+                $sPrivs = extractUserPrivilegesPhp($su['privileges'] ?? null);
+                if (!empty($sPrivs['can_manage_all_schools'])) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+function resolvePhpCampusScope(PDO $db, array $authUser, ?string $requestedCampus = null): array {
+    $state = loadPhpPortalSnapshotState($db);
+    $campuses = is_array($state['campuses'] ?? null) ? $state['campuses'] : [];
+    $primaryCampusId = !empty($campuses[0]['campus_id']) ? (string)$campuses[0]['campus_id'] : 'campus_sec';
+    $canManageAll = hasCrossCampusAuthorityPhp($db, $authUser, $state);
+
+    $assignedCid = trim((string)($authUser['campus_id'] ?? ''));
+    if (($assignedCid === '' || strtoupper($assignedCid) === 'ALL') && !$canManageAll && !empty($authUser['id'])) {
+        try {
+            $stmt = $db->prepare('SELECT campus_id FROM users WHERE id = :id LIMIT 1');
+            $stmt->execute([':id' => (int)$authUser['id']]);
+            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            if ($row && !empty($row['campus_id'])) {
+                $assignedCid = trim((string)$row['campus_id']);
+            }
+        } catch (Throwable $e) {
+            // Ignore
+        }
+    }
+
+    $req = trim((string)($requestedCampus ?? ''));
+    if ($canManageAll) {
+        $effectiveCampusId = ($req !== '' && strtoupper($req) !== 'ALL') ? $req : 'ALL';
+    } else {
+        $effectiveCampusId = ($assignedCid !== '' && strtoupper($assignedCid) !== 'ALL') ? $assignedCid : $primaryCampusId;
+    }
+
+    return [
+        'can_manage_all' => $canManageAll,
+        'assigned_campus_id' => $assignedCid,
+        'primary_campus_id' => $primaryCampusId,
+        'effective_campus_id' => $effectiveCampusId,
+        'allow_unassigned' => count($campuses) <= 1,
+    ];
+}
+
+function buildPhpCampusFilterSql(string $alias, array $scope, array &$params, string $paramName = ':sc_cid'): string {
+    $effective = (string)($scope['effective_campus_id'] ?? 'ALL');
+    if ($effective === '' || strtoupper($effective) === 'ALL') {
+        return '';
+    }
+    $params[$paramName] = $effective;
+    if (!empty($scope['allow_unassigned'])) {
+        return " AND ({$alias}.campus_id = {$paramName} OR {$alias}.campus_id IS NULL OR {$alias}.campus_id = '')";
+    }
+    return " AND {$alias}.campus_id = {$paramName}";
+}
+
+function isRecordInPhpCampusScope(?string $recordCampusId, array $scope): bool {
+    $effective = (string)($scope['effective_campus_id'] ?? 'ALL');
+    if ($effective === '' || strtoupper($effective) === 'ALL') {
+        return true;
+    }
+    $cid = trim((string)($recordCampusId ?? ''));
+    if ($cid === '') {
+        return !empty($scope['allow_unassigned']);
+    }
+    if (strtoupper($cid) === 'ALL') {
+        return false;
+    }
+    return $cid === $effective;
+}
+
+function getWriteCampusIdPhp(array $scope, ?string $requestedCampus = null): string {
+    if (empty($scope['can_manage_all'])) {
+        return (string)($scope['effective_campus_id'] ?? $scope['primary_campus_id'] ?? 'campus_sec');
+    }
+    $req = trim((string)($requestedCampus ?? ''));
+    if ($req !== '' && strtoupper($req) !== 'ALL') {
+        return $req;
+    }
+    $eff = (string)($scope['effective_campus_id'] ?? 'ALL');
+    if ($eff !== '' && strtoupper($eff) !== 'ALL') {
+        return $eff;
+    }
+    return (string)($scope['primary_campus_id'] ?? 'campus_sec');
+}
+
+function getScopedResultLockPhp(PDO $db, ?string $campusId = null): ?array {
+    try {
+        $stmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
+        $row = $stmt ? $stmt->fetch(PDO::FETCH_ASSOC) : null;
+        if ($row && !empty($row['state_json'])) {
+            $data = json_decode($row['state_json'], true);
+            if (is_array($data)) {
+                $targetCid = trim((string)($campusId ?? ''));
+                $campuses = is_array($data['campuses'] ?? null) ? $data['campuses'] : [];
+                $primaryCid = !empty($campuses[0]['campus_id']) ? (string)$campuses[0]['campus_id'] : 'campus_sec';
+                if ($targetCid !== '' && strtoupper($targetCid) !== 'ALL') {
+                    foreach ($campuses as $c) {
+                        if (is_array($c) && (string)($c['campus_id'] ?? '') === $targetCid) {
+                            if (isset($c['result_lock']) && is_array($c['result_lock'])) {
+                                return $c['result_lock'];
+                            }
+                            if ($targetCid !== $primaryCid) {
+                                return ['locked_for_learners' => false];
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (isset($data['result_lock']) && is_array($data['result_lock'])) {
+                    return $data['result_lock'];
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        // Ignore if snapshot table is absent; callers fail closed
+    }
+    return null;
+}
+
+

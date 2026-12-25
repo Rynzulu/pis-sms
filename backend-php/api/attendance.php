@@ -51,7 +51,22 @@ if ($method === 'GET') {
         exit;
     }
 
+    $scope = in_array($role, $staffRoles, true)
+        ? resolvePhpCampusScope($db, $authUser, $_GET['campus_id'] ?? null)
+        : null;
+
     if ($student_id) {
+        if ($scope !== null) {
+            $chkStmt = $db->prepare("SELECT campus_id FROM students WHERE student_id = :sid LIMIT 1");
+            $chkStmt->execute([':sid' => (int)$student_id]);
+            $chkRow = $chkStmt->fetch();
+            if ($chkRow && !isRecordInPhpCampusScope($chkRow['campus_id'] ?? null, $scope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Student belongs to another school.']);
+                exit;
+            }
+        }
+
         $stmt = $db->prepare("SELECT a.*, s.first_name, s.last_name 
                               FROM attendance a 
                               JOIN students s ON a.student_id = s.student_id 
@@ -81,6 +96,17 @@ if ($method === 'GET') {
     }
 
     if ($class_id && $date) {
+        if ($scope !== null) {
+            $cChk = $db->prepare("SELECT campus_id FROM classes WHERE class_id = :cid LIMIT 1");
+            $cChk->execute([':cid' => (int)$class_id]);
+            $cRow = $cChk->fetch();
+            if ($cRow && !isRecordInPhpCampusScope($cRow['campus_id'] ?? null, $scope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Class belongs to another school.']);
+                exit;
+            }
+        }
+
         $stmt = $db->prepare("SELECT s.student_id, s.first_name, s.last_name, s.admission_no, 
                                      a.attendance_id, a.status, a.remarks 
                               FROM students s
@@ -92,19 +118,24 @@ if ($method === 'GET') {
         exit;
     }
 
-    // Default for staff: latest 100 entries
-    $stmt = $db->query("SELECT a.*, s.first_name, s.last_name, c.class_name, c.section
-                        FROM attendance a
-                        JOIN students s ON a.student_id = s.student_id
-                        LEFT JOIN classes c ON s.class_id = c.class_id
-                        ORDER BY a.date DESC, a.attendance_id DESC LIMIT 100");
+    // Default for staff: latest 100 entries scoped to active school
+    $params = [];
+    $campusSql = $scope !== null ? buildPhpCampusFilterSql('s', $scope, $params) : '';
+    $stmt = $db->prepare("SELECT a.*, s.first_name, s.last_name, c.class_name, c.section
+                          FROM attendance a
+                          JOIN students s ON a.student_id = s.student_id
+                          LEFT JOIN classes c ON s.class_id = c.class_id
+                          WHERE 1=1{$campusSql}
+                          ORDER BY a.date DESC, a.attendance_id DESC LIMIT 100");
+    $stmt->execute($params);
     echo json_encode(['success' => true, 'data' => $stmt->fetchAll()]);
     exit;
 }
 
 if ($method === 'POST') {
-    requireRoles($staffRoles);
-    $input = json_decode(file_get_contents('php://input'), true);
+    $postUser = requireRoles($staffRoles);
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $postScope = resolvePhpCampusScope($db, $postUser, $input['campus_id'] ?? ($_GET['campus_id'] ?? null));
     $records = $input['records'] ?? [];
     $date = !empty($input['date']) ? substr((string)$input['date'], 0, 10) : date('Y-m-d');
 
@@ -114,23 +145,52 @@ if ($method === 'POST') {
         exit;
     }
 
+    $studentIds = array_values(array_unique(array_filter(array_map(fn($r) => (int)($r['student_id'] ?? 0), $records), fn($id) => $id > 0)));
+    $studentCampuses = [];
+    if (!empty($studentIds)) {
+        $placeholders = implode(',', array_fill(0, count($studentIds), '?'));
+        $sChk = $db->prepare("SELECT student_id, campus_id FROM students WHERE student_id IN ({$placeholders})");
+        $sChk->execute($studentIds);
+        foreach ($sChk->fetchAll() as $sr) {
+            $studentCampuses[(int)$sr['student_id']] = (string)($sr['campus_id'] ?? '');
+        }
+        foreach ($studentIds as $sid) {
+            if (!array_key_exists($sid, $studentCampuses)) {
+                http_response_code(404);
+                echo json_encode(['success' => false, 'message' => "Student #{$sid} not found."]);
+                exit;
+            }
+            if (!isRecordInPhpCampusScope($studentCampuses[$sid], $postScope)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Cannot record attendance for students from another school.']);
+                exit;
+            }
+        }
+    }
+
+    $defaultWriteCampus = getWriteCampusIdPhp($postScope, $input['campus_id'] ?? null);
     $validStatuses = ['present', 'absent', 'late', 'excused'];
-    $stmt = $db->prepare("INSERT INTO attendance (student_id, date, status, remarks)
-                          VALUES (:sid, :dt, :st, :rem)
-                          ON DUPLICATE KEY UPDATE status = :st_upd, remarks = :rem_upd");
+    $stmt = $db->prepare("INSERT INTO attendance (campus_id, student_id, date, status, remarks)
+                          VALUES (:scid, :sid, :dt, :st, :rem)
+                          ON DUPLICATE KEY UPDATE status = :st_upd, remarks = :rem_upd, campus_id = :scid_upd");
 
     $db->beginTransaction();
     try {
         foreach ($records as $rec) {
+            $sid = (int)($rec['student_id'] ?? 0);
+            if ($sid <= 0) continue;
+            $rowCid = ($studentCampuses[$sid] ?? '') !== '' ? $studentCampuses[$sid] : $defaultWriteCampus;
             $status = in_array($rec['status'] ?? '', $validStatuses, true) ? $rec['status'] : 'present';
             $remarks = $rec['remarks'] ?? null;
             $stmt->execute([
-                ':sid'     => (int)$rec['student_id'],
-                ':dt'      => $date,
-                ':st'      => $status,
-                ':rem'     => $remarks,
-                ':st_upd'  => $status,
-                ':rem_upd' => $remarks,
+                ':scid'     => $rowCid,
+                ':sid'      => $sid,
+                ':dt'       => $date,
+                ':st'       => $status,
+                ':rem'      => $remarks,
+                ':st_upd'   => $status,
+                ':rem_upd'  => $remarks,
+                ':scid_upd' => $rowCid,
             ]);
         }
         $db->commit();
@@ -144,3 +204,4 @@ if ($method === 'POST') {
     }
     exit;
 }
+

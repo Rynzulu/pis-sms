@@ -34,34 +34,25 @@ function normalizeExamTermKey(string $term): string {
     return strtoupper(trim((string)preg_replace('/\s+/', ' ', $term)));
 }
 
-function isExamResultsLockedForLearners(PDO $db, ?string $term = null): bool {
-    try {
-        $stmt = $db->query("SELECT state_json FROM school_state_snapshots WHERE id = 1 LIMIT 1");
-        $row = $stmt ? $stmt->fetch(PDO::FETCH_ASSOC) : null;
-        if ($row && !empty($row['state_json'])) {
-            $data = json_decode($row['state_json'], true);
-            if (is_array($data) && isset($data['result_lock']) && is_array($data['result_lock'])) {
-                $rl = $data['result_lock'];
-                $fallback = array_key_exists('locked_for_learners', $rl) ? (bool)$rl['locked_for_learners'] : true;
-                if ($term === null || trim($term) === '' || empty($rl['term_locks']) || !is_array($rl['term_locks'])) {
-                    return $fallback;
-                }
-                $key = normalizeExamTermKey($term);
-                if (isset($rl['term_locks'][$key]) && is_array($rl['term_locks'][$key]) && array_key_exists('locked_for_learners', $rl['term_locks'][$key])) {
-                    return (bool)$rl['term_locks'][$key]['locked_for_learners'];
-                }
-                foreach ($rl['term_locks'] as $k => $v) {
-                    if (normalizeExamTermKey((string)$k) === $key && is_array($v) && array_key_exists('locked_for_learners', $v)) {
-                        return (bool)$v['locked_for_learners'];
-                    }
-                }
-                return $fallback;
-            }
-        }
-    } catch (Exception $e) {
-        // Ignore if snapshot table absent; default locked
+function isExamResultsLockedForLearners(PDO $db, ?string $term = null, ?string $campusId = null): bool {
+    $rl = getScopedResultLockPhp($db, $campusId);
+    if (!$rl) {
+        return true;
     }
-    return true;
+    $fallback = array_key_exists('locked_for_learners', $rl) ? (bool)$rl['locked_for_learners'] : true;
+    if ($term === null || trim($term) === '' || empty($rl['term_locks']) || !is_array($rl['term_locks'])) {
+        return $fallback;
+    }
+    $key = normalizeExamTermKey($term);
+    if (isset($rl['term_locks'][$key]) && is_array($rl['term_locks'][$key]) && array_key_exists('locked_for_learners', $rl['term_locks'][$key])) {
+        return (bool)$rl['term_locks'][$key]['locked_for_learners'];
+    }
+    foreach ($rl['term_locks'] as $k => $v) {
+        if (normalizeExamTermKey((string)$k) === $key && is_array($v) && array_key_exists('locked_for_learners', $v)) {
+            return (bool)$v['locked_for_learners'];
+        }
+    }
+    return $fallback;
 }
 
 if ($method === 'GET') {
@@ -69,21 +60,29 @@ if ($method === 'GET') {
     $action = $_GET['action'] ?? 'list';
     $exam_id = $_GET['exam_id'] ?? null;
     $class_id = $_GET['class_id'] ?? null;
+    $isLearnerRole = in_array($role, ['student', 'parent'], true);
+    $scope = !$isLearnerRole
+        ? resolvePhpCampusScope($db, $authUser, $_GET['campus_id'] ?? null)
+        : null;
 
     if ($action === 'marks' && $exam_id) {
-        if (in_array($role, ['student', 'parent'], true)) {
-            $examTerm = null;
-            try {
-                $exStmt = $db->prepare("SELECT term FROM exams WHERE exam_id = :eid LIMIT 1");
-                $exStmt->execute([':eid' => (int)$exam_id]);
-                $exRow = $exStmt->fetch(PDO::FETCH_ASSOC);
-                if ($exRow && !empty($exRow['term'])) {
-                    $examTerm = (string)$exRow['term'];
-                }
-            } catch (Exception $e) {
-                $examTerm = null;
-            }
-            if (isExamResultsLockedForLearners($db, $examTerm)) {
+        $exStmt = $db->prepare("SELECT term, campus_id FROM exams WHERE exam_id = :eid LIMIT 1");
+        $exStmt->execute([':eid' => (int)$exam_id]);
+        $exRow = $exStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$exRow) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'message' => 'Exam not found.']);
+            exit;
+        }
+        if ($scope !== null && !isRecordInPhpCampusScope($exRow['campus_id'] ?? null, $scope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Exam belongs to another school.']);
+            exit;
+        }
+        if ($isLearnerRole) {
+            $examTerm = !empty($exRow['term']) ? (string)$exRow['term'] : null;
+            $examCampus = !empty($exRow['campus_id']) ? (string)$exRow['campus_id'] : ($authUser['campus_id'] ?? null);
+            if (isExamResultsLockedForLearners($db, $examTerm, $examCampus)) {
                 echo json_encode([
                     'success' => true,
                     'locked' => true,
@@ -120,7 +119,22 @@ if ($method === 'GET') {
     }
 
     if ($action === 'analytics' && $exam_id) {
-        requireRoles($staffRoles);
+        $anUser = requireRoles($staffRoles);
+        $anScope = resolvePhpCampusScope($db, $anUser, $_GET['campus_id'] ?? null);
+        $exStmt = $db->prepare("SELECT campus_id FROM exams WHERE exam_id = :eid LIMIT 1");
+        $exStmt->execute([':eid' => (int)$exam_id]);
+        $exRow = $exStmt->fetch();
+        if (!$exRow) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'message' => 'Exam not found.']);
+            exit;
+        }
+        if (!isRecordInPhpCampusScope($exRow['campus_id'] ?? null, $anScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Exam belongs to another school.']);
+            exit;
+        }
+
         $stmt = $db->prepare("SELECT marks_obtained, grade FROM exam_marks WHERE exam_id = :eid");
         $stmt->execute([':eid' => (int)$exam_id]);
         $rows = $stmt->fetchAll();
@@ -147,15 +161,53 @@ if ($method === 'GET') {
         exit;
     }
 
-    // List exams
+    // List exams scoped to active campus (or learner's own campus/class)
     $sql = "SELECT e.*, c.class_name, c.section 
             FROM exams e 
             JOIN classes c ON e.class_id = c.class_id 
             WHERE 1=1";
     $params = [];
-    if ($class_id) {
-        $sql .= " AND e.class_id = :cid";
-        $params[':cid'] = (int)$class_id;
+    if ($role === 'student') {
+        $sLookup = $db->prepare("SELECT class_id, campus_id FROM students WHERE user_id = :uid LIMIT 1");
+        $sLookup->execute([':uid' => (int)$authUser['id']]);
+        $sRow = $sLookup->fetch();
+        if (!$sRow) {
+            echo json_encode(['success' => true, 'data' => []]);
+            exit;
+        }
+        $sql .= " AND e.class_id = :own_cid";
+        $params[':own_cid'] = (int)$sRow['class_id'];
+        if (!empty($sRow['campus_id'])) {
+            $sql .= " AND e.campus_id = :own_scid";
+            $params[':own_scid'] = (string)$sRow['campus_id'];
+        }
+    } elseif ($role === 'parent') {
+        $pLookup = $db->prepare("SELECT DISTINCT class_id, campus_id FROM students WHERE parent_id = :pid AND class_id IS NOT NULL");
+        $pLookup->execute([':pid' => (int)$authUser['id']]);
+        $pRows = $pLookup->fetchAll();
+        if (empty($pRows)) {
+            echo json_encode(['success' => true, 'data' => []]);
+            exit;
+        }
+        $cids = array_values(array_unique(array_map(fn($r) => (int)$r['class_id'], $pRows)));
+        $inPh = [];
+        foreach ($cids as $idx => $cidVal) {
+            $k = ":pcid_{$idx}";
+            $inPh[] = $k;
+            $params[$k] = $cidVal;
+        }
+        $sql .= " AND e.class_id IN (" . implode(',', $inPh) . ")";
+    } else {
+        if (!in_array($role, $staffRoles, true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden.']);
+            exit;
+        }
+        $sql .= buildPhpCampusFilterSql('e', $scope, $params);
+        if ($class_id) {
+            $sql .= " AND e.class_id = :cid";
+            $params[':cid'] = (int)$class_id;
+        }
     }
     $sql .= " ORDER BY e.exam_date DESC, e.exam_id DESC";
     $stmt = $db->prepare($sql);
@@ -165,9 +217,10 @@ if ($method === 'GET') {
 }
 
 if ($method === 'POST') {
-    requireRoles($staffRoles);
+    $postUser = requireRoles($staffRoles);
     $action = $_GET['action'] ?? 'create';
-    $input = json_decode(file_get_contents('php://input'), true);
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $postScope = resolvePhpCampusScope($db, $postUser, $input['campus_id'] ?? ($_GET['campus_id'] ?? null));
 
     if ($action === 'save_marks') {
         $exam_id = (int)($input['exam_id'] ?? 0);
@@ -179,9 +232,48 @@ if ($method === 'POST') {
             exit;
         }
 
-        $stmt = $db->prepare("INSERT INTO exam_marks (exam_id, student_id, marks_obtained, grade, points, standard, remarks) 
-                              VALUES (:eid, :sid, :marks, :gr, :pts, :std, :rem) 
-                              ON DUPLICATE KEY UPDATE marks_obtained = :marks_upd, grade = :gr_upd, points = :pts_upd, standard = :std_upd, remarks = :rem_upd");
+        $exStmt = $db->prepare("SELECT exam_id, campus_id FROM exams WHERE exam_id = :eid LIMIT 1");
+        $exStmt->execute([':eid' => $exam_id]);
+        $exRow = $exStmt->fetch();
+        if (!$exRow) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'message' => 'Exam not found.']);
+            exit;
+        }
+        if (!isRecordInPhpCampusScope($exRow['campus_id'] ?? null, $postScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Exam belongs to another school.']);
+            exit;
+        }
+
+        $studentIds = array_values(array_unique(array_filter(array_map(fn($m) => (int)($m['student_id'] ?? 0), $marks), fn($id) => $id > 0)));
+        if (!empty($studentIds)) {
+            $placeholders = implode(',', array_fill(0, count($studentIds), '?'));
+            $sChk = $db->prepare("SELECT student_id, campus_id FROM students WHERE student_id IN ({$placeholders})");
+            $sChk->execute($studentIds);
+            $stuMap = [];
+            foreach ($sChk->fetchAll() as $sr) {
+                $stuMap[(int)$sr['student_id']] = (string)($sr['campus_id'] ?? '');
+            }
+            $exScope = !empty($exRow['campus_id'])
+                ? ['effective_campus_id' => (string)$exRow['campus_id'], 'allow_unassigned' => $postScope['allow_unassigned']]
+                : $postScope;
+            foreach ($studentIds as $sid) {
+                if (!array_key_exists($sid, $stuMap) || !isRecordInPhpCampusScope($stuMap[$sid], $exScope)) {
+                    http_response_code(403);
+                    echo json_encode(['success' => false, 'message' => 'Forbidden: One or more students do not belong to this exam\'s school.']);
+                    exit;
+                }
+            }
+        }
+
+        $examCampus = trim((string)($exRow['campus_id'] ?? '')) !== ''
+            ? (string)$exRow['campus_id']
+            : getWriteCampusIdPhp($postScope, $input['campus_id'] ?? null);
+
+        $stmt = $db->prepare("INSERT INTO exam_marks (campus_id, exam_id, student_id, marks_obtained, grade, points, standard, remarks) 
+                              VALUES (:scid, :eid, :sid, :marks, :gr, :pts, :std, :rem) 
+                              ON DUPLICATE KEY UPDATE marks_obtained = :marks_upd, grade = :gr_upd, points = :pts_upd, standard = :std_upd, remarks = :rem_upd, campus_id = :scid_upd");
 
         $db->beginTransaction();
         try {
@@ -190,6 +282,7 @@ if ($method === 'POST') {
                 $converted = convertScoreTo9Point($score);
                 $remarks = $m['remarks'] ?? null;
                 $stmt->execute([
+                    ':scid'      => $examCampus,
                     ':eid'       => $exam_id,
                     ':sid'       => (int)$m['student_id'],
                     ':marks'     => $score,
@@ -202,6 +295,7 @@ if ($method === 'POST') {
                     ':pts_upd'   => $converted['points'],
                     ':std_upd'   => $converted['standard'],
                     ':rem_upd'   => $remarks,
+                    ':scid_upd'  => $examCampus,
                 ]);
             }
             $db->commit();
@@ -217,15 +311,35 @@ if ($method === 'POST') {
     }
 
     // Create exam
+    $classId = (int)($input['class_id'] ?? 0);
+    $cStmt = $db->prepare("SELECT class_id, campus_id FROM classes WHERE class_id = :cid LIMIT 1");
+    $cStmt->execute([':cid' => $classId]);
+    $cRow = $cStmt->fetch();
+    if (!$cRow) {
+        http_response_code(404);
+        echo json_encode(['success' => false, 'message' => 'Selected class not found.']);
+        exit;
+    }
+    if (!isRecordInPhpCampusScope($cRow['campus_id'] ?? null, $postScope)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Class belongs to another school.']);
+        exit;
+    }
+
+    $writeCampus = trim((string)($cRow['campus_id'] ?? '')) !== ''
+        ? (string)$cRow['campus_id']
+        : getWriteCampusIdPhp($postScope, $input['campus_id'] ?? null);
+
     $validTypes = ['Midterm', 'Final', 'Quiz', 'Unit Assessment', 'Mock', 'Continuous Assessment'];
     $examType = in_array($input['exam_type'] ?? '', $validTypes, true) ? $input['exam_type'] : 'Midterm';
 
-    $stmt = $db->prepare("INSERT INTO exams (title, exam_type, class_id, subject, total_marks, passing_marks, exam_date, start_time, end_time, term, academic_year) 
-                          VALUES (:title, :type, :cid, :sub, :total, :pass, :dt, :start, :end, :term, :yr)");
+    $stmt = $db->prepare("INSERT INTO exams (campus_id, title, exam_type, class_id, subject, total_marks, passing_marks, exam_date, start_time, end_time, term, academic_year) 
+                          VALUES (:scid, :title, :type, :cid, :sub, :total, :pass, :dt, :start, :end, :term, :yr)");
     $stmt->execute([
+        ':scid'  => $writeCampus,
         ':title' => $input['title'],
         ':type'  => $examType,
-        ':cid'   => (int)$input['class_id'],
+        ':cid'   => $classId,
         ':sub'   => $input['subject'],
         ':total' => (float)($input['total_marks'] ?? 100),
         ':pass'  => (float)($input['passing_marks'] ?? 40),
@@ -236,6 +350,7 @@ if ($method === 'POST') {
         ':yr'    => $input['academic_year'] ?? '2026'
     ]);
 
-    echo json_encode(['success' => true, 'exam_id' => $db->lastInsertId(), 'message' => 'Exam created.']);
+    echo json_encode(['success' => true, 'exam_id' => $db->lastInsertId(), 'campus_id' => $writeCampus, 'message' => 'Exam created.']);
     exit;
 }
+

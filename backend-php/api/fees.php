@@ -20,10 +20,14 @@ if ($method === 'GET') {
     $student_id = $_GET['student_id'] ?? null;
     $parent_id = $_GET['parent_id'] ?? null;
     $fee_id = $_GET['fee_id'] ?? null;
+    $isLearnerRole = in_array($role, ['student', 'parent'], true);
+    $scope = !$isLearnerRole && in_array($role, $staffRoles, true)
+        ? resolvePhpCampusScope($db, $authUser, $_GET['campus_id'] ?? null)
+        : null;
 
     if ($fee_id) {
         $sql = "SELECT f.*, s.first_name, s.last_name, s.admission_no, s.user_id AS student_user_id, s.parent_id AS student_parent_id,
-                       c.class_name, c.section, u.email as student_email
+                       s.campus_id AS student_campus_id, c.class_name, c.section, u.email as student_email
                 FROM fees f
                 JOIN students s ON f.student_id = s.student_id
                 JOIN users u ON s.user_id = u.id
@@ -47,6 +51,13 @@ if ($method === 'GET') {
             http_response_code(403);
             echo json_encode(['success' => false, 'message' => 'Forbidden.']);
             exit;
+        }
+        if (!$isLearnerRole) {
+            if (!in_array($role, $staffRoles, true) || ($scope !== null && !isRecordInPhpCampusScope($row['campus_id'] ?? $row['student_campus_id'] ?? null, $scope))) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: Invoice belongs to another school.']);
+                exit;
+            }
         }
 
         $row['fee_id'] = (int)$row['fee_id'];
@@ -72,6 +83,7 @@ if ($method === 'GET') {
         $sql .= " AND s.parent_id = :auth_pid";
         $params[':auth_pid'] = (int)$authUser['id'];
     } elseif (in_array($role, $staffRoles, true)) {
+        $sql .= buildPhpCampusFilterSql('s', $scope, $params);
         if ($student_id) {
             $sql .= " AND f.student_id = :sid";
             $params[':sid'] = (int)$student_id;
@@ -116,9 +128,10 @@ if ($method === 'GET') {
 }
 
 if ($method === 'POST') {
-    requireRoles($adminRoles);
+    $postUser = requireRoles($adminRoles);
     $action = $_GET['action'] ?? 'create';
-    $input = json_decode(file_get_contents('php://input'), true);
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $postScope = resolvePhpCampusScope($db, $postUser, $input['campus_id'] ?? ($_GET['campus_id'] ?? null));
 
     if ($action === 'pay') {
         $fee_id = (int)($input['fee_id'] ?? 0);
@@ -130,13 +143,21 @@ if ($method === 'POST') {
             exit;
         }
 
-        $fStmt = $db->prepare("SELECT total_amount, paid_amount FROM fees WHERE fee_id = :fid LIMIT 1");
+        $fStmt = $db->prepare("SELECT f.total_amount, f.paid_amount, f.campus_id, s.campus_id AS student_campus_id
+                               FROM fees f
+                               JOIN students s ON f.student_id = s.student_id
+                               WHERE f.fee_id = :fid LIMIT 1");
         $fStmt->execute([':fid' => $fee_id]);
         $fee = $fStmt->fetch();
 
         if (!$fee) {
             http_response_code(404);
             echo json_encode(['success' => false, 'message' => 'Fee invoice not found.']);
+            exit;
+        }
+        if (!isRecordInPhpCampusScope($fee['campus_id'] ?? $fee['student_campus_id'] ?? null, $postScope)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Cannot record payment for another school\'s invoice.']);
             exit;
         }
 
@@ -164,12 +185,31 @@ if ($method === 'POST') {
         exit;
     }
 
+    $sChk = $db->prepare("SELECT student_id, campus_id FROM students WHERE student_id = :sid LIMIT 1");
+    $sChk->execute([':sid' => $student_id]);
+    $sRow = $sChk->fetch();
+    if (!$sRow) {
+        http_response_code(404);
+        echo json_encode(['success' => false, 'message' => 'Student not found.']);
+        exit;
+    }
+    if (!isRecordInPhpCampusScope($sRow['campus_id'] ?? null, $postScope)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Student belongs to another school.']);
+        exit;
+    }
+
+    $writeCampus = trim((string)($sRow['campus_id'] ?? '')) !== ''
+        ? (string)$sRow['campus_id']
+        : getWriteCampusIdPhp($postScope, $input['campus_id'] ?? null);
+
     $status = ($paid_amount >= $total_amount && $total_amount > 0) ? 'paid' : ($paid_amount > 0 ? 'partial' : 'unpaid');
     $receipt_no = $paid_amount > 0 ? 'REC-' . date('Y') . '-' . random_int(1000, 9999) : null;
 
-    $stmt = $db->prepare("INSERT INTO fees (student_id, title, total_amount, paid_amount, due_date, status, receipt_no)
-                          VALUES (:sid, :title, :total, :paid, :due, :st, :rec)");
+    $stmt = $db->prepare("INSERT INTO fees (campus_id, student_id, title, total_amount, paid_amount, due_date, status, receipt_no)
+                          VALUES (:scid, :sid, :title, :total, :paid, :due, :st, :rec)");
     $stmt->execute([
+        ':scid'  => $writeCampus,
         ':sid'   => $student_id,
         ':title' => $title,
         ':total' => $total_amount,
@@ -179,6 +219,7 @@ if ($method === 'POST') {
         ':rec'   => $receipt_no
     ]);
 
-    echo json_encode(['success' => true, 'message' => 'Fee invoice created.', 'fee_id' => $db->lastInsertId()]);
+    echo json_encode(['success' => true, 'message' => 'Fee invoice created.', 'fee_id' => $db->lastInsertId(), 'campus_id' => $writeCampus]);
     exit;
 }
+

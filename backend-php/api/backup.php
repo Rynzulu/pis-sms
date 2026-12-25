@@ -12,13 +12,22 @@ sendApiHeaders('GET, POST, OPTIONS');
 
 $action = $_GET['action'] ?? 'backup';
 if ($action === 'restore') {
-    requireRoles(['superadmin']);
+    $authUser = requireRoles(['superadmin']);
 } else {
-    requireRoles(['superadmin', 'admin']);
+    $authUser = requireRoles(['superadmin', 'admin']);
 }
 
 $database = new Database();
 $db = $database->connect();
+
+if (!hasCrossCampusAuthorityPhp($db, $authUser)) {
+    http_response_code(403);
+    echo json_encode([
+        'success' => false,
+        'message' => 'Forbidden: Full-database backup and restore require Superadmin authority.'
+    ]);
+    exit;
+}
 
 if ($action === 'backup') {
     $tables = ['users', 'campuses', 'academic_years', 'school_sections', 'classes', 'teachers', 'students', 'subjects', 'subject_assignments', 'assessment_columns', 'result_locks', 'attendance', 'marks', 'subject_scores', 'exams', 'exam_marks', 'fees', 'timetable', 'hostel_blocks', 'hostel_allocations', 'exeat_permits', 'meal_cards', 'meal_logs', 'transport_vehicles', 'transport_routes', 'notices', 'calendar_events', 'learning_materials', 'homework_submissions', 'school_state_snapshots'];
